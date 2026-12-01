@@ -4,8 +4,10 @@
  * @fileoverview Public entity reads (sitemap, llms.txt, entity pages) on Supabase
  * @description The framework's record readers (`readEntityPageRecord`, `listStaticParams`,
  * `buildSitemap`) query `SupabasePublicReader` with the entity's read schema
- * (`entityReadSchemas`). Rows then keep the entity's field names, with every column RLS
- * returns (`select=*`, no visibility filter), as before the schema was passed.
+ * (`entityReadSchemas`). Rows then keep the entity's field names, with the columns a
+ * signed-out visitor may select (the `guest` fields, `id`, `status`, `updated_at`: the
+ * `anon` column privileges the SQL generator grants; never `select=*`, which `anon` may not
+ * run on a column-restricted table), no visibility filter.
  *
  * - snake_case entity (isousou shape): without the schema the reader camelCased every
  *   column (`availability_date` → `availabilityDate`): the entity page title lost
@@ -96,7 +98,7 @@ const productEntity = defineEntity({
   },
 });
 
-/** Stored rows: what RLS lets a signed-out visitor read with `select=*`. */
+/** Stored rows: what RLS lets a signed-out visitor read (columns as selected). */
 const ROWS: Record<string, Record<string, unknown>[]> = {
   flats: [
     {
@@ -197,13 +199,17 @@ const pageSeo = (record: Record<string, unknown>, route: typeof FLATS, value: st
 describe('SupabasePublicReader with the read schema', () => {
   // Keys: the entity's field names, and the default mapper's camelCase for every other
   // column (`createEntityAwareMapper`: `reverseMap.get(dbCol) ?? snakeToCamel(dbCol)`)
-  it('reads every column RLS returns (select=*), keyed by the entity field names', async () => {
+  it('selects the guest columns, id, status and updated_at (never *), keyed by the entity field names', async () => {
     const fake = client();
     const crud = new SupabasePublicReader(fake.client);
 
     const record = await readEntityPageRecord(FLATS, 'f1', crud, HIDDEN_STATUSES, READ_SCHEMAS);
 
-    expect(fake.selects).toEqual(['*']);
+    expect(fake.selects).toHaveLength(1);
+    expect(fake.selects[0]!.split(',').sort()).toEqual(
+      ['availability_date', 'district_code', 'id', 'rent_cc', 'size', 'status', 'updated_at']
+    );
+    // owner_note (admin) is not selected: anon has no privilege on it
     expect(record).toEqual({
       id: 'f1',
       status: 'available',
@@ -211,7 +217,6 @@ describe('SupabasePublicReader with the read schema', () => {
       size: 20,
       rent_cc: 850,
       availability_date: '2099-01-01',
-      owner_note: 'Keys with the concierge',
       updatedAt: '2026-11-01T00:00:00.000Z',
     });
   });
@@ -235,7 +240,8 @@ describe('SupabasePublicReader with the read schema', () => {
     const crud = new SupabasePublicReader(client().client);
     const record = await readEntityPageRecord(PRODUCTS, 'serum', crud, HIDDEN_STATUSES, READ_SCHEMAS);
 
-    // Every key the default (camelCase) mapper gave: declared fields and the other columns
+    // The guest fields plus the technical status and updatedAt (selected for every read);
+    // an undeclared column (supplier_moq) is not selected
     expect(record).toEqual({
       id: 'p1',
       status: 'available',
@@ -243,7 +249,6 @@ describe('SupabasePublicReader with the read schema', () => {
       slug: 'serum',
       rrpInclVat: 32,
       updatedAt: '2026-11-02T10:00:00.000Z',
-      supplierMoq: 6,
     });
     const { jsonLd } = pageSeo(record!, PRODUCTS, 'serum');
     expect(jsonLd).toMatchObject({

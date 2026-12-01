@@ -13,35 +13,125 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import type {
   IStorageAdapter,
+  PrivateUploadResult,
   UploadOptions,
   UploadResult,
 } from '@donotdev/core';
 import { wrapStorageError } from '@donotdev/core';
 
 /**
+ * Options of {@link SupabaseStorageAdapter}.
+ *
+ * @version 0.1.0
+ * @since 0.3.6
+ */
+export interface SupabaseStorageAdapterOptions {
+  /**
+   * Private bucket (`public = false`) for private files (file fields with
+   * `options.fieldSpecific.private: true`). Read through signed URLs only; who may read,
+   * write and delete is set by the app's storage.objects RLS policies on this bucket.
+   * Without it, private uploads, deletes and signed URLs throw.
+   */
+  privateBucket?: string;
+}
+
+/**
  * Supabase Storage adapter implementing IStorageAdapter.
  *
- * Bucket is set once at construction (required). `storagePath` in upload
- * options is an optional folder prefix within the bucket.
+ * Public bucket is set once at construction (required); the private bucket is the
+ * `privateBucket` option. `storagePath` in upload options is an optional folder prefix
+ * within the bucket.
  *
- * @version 0.3.0
+ * @example
+ * ```ts
+ * new SupabaseStorageAdapter(supabase, 'uploads', { privateBucket: 'private' });
+ * ```
+ *
+ * @version 0.4.0
  * @since 0.0.1
  */
 export class SupabaseStorageAdapter implements IStorageAdapter {
   constructor(
     private readonly client: SupabaseClient,
-    private readonly bucket: string
+    private readonly bucket: string,
+    private readonly options: SupabaseStorageAdapterOptions = {}
   ) {}
 
   async upload(
     file: File | Blob,
     options?: UploadOptions
   ): Promise<UploadResult> {
+    const path = await this.putObject(this.bucket, 'upload', file, options);
+    const {
+      data: { publicUrl },
+    } = this.client.storage.from(this.bucket).getPublicUrl(path);
+    return {
+      url: publicUrl,
+      path,
+    };
+  }
+
+  async uploadPrivate(
+    file: File | Blob,
+    options?: UploadOptions
+  ): Promise<PrivateUploadResult> {
+    const bucket = this.privateBucket('uploadPrivate', options?.storagePath);
+    const path = await this.putObject(bucket, 'uploadPrivate', file, options);
+    return { path };
+  }
+
+  async getSignedUrl(path: string, expiresInSeconds: number): Promise<string> {
+    const bucket = this.privateBucket('getSignedUrl', path);
+    try {
+      const { data, error } = await this.client.storage
+        .from(bucket)
+        .createSignedUrl(path, expiresInSeconds);
+      if (error) throw error;
+      if (!data?.signedUrl) throw new Error('Signing returned no URL');
+      return data.signedUrl;
+    } catch (error) {
+      throw wrapStorageError(
+        error,
+        'SupabaseStorageAdapter',
+        'getSignedUrl',
+        path
+      );
+    }
+  }
+
+  async deletePrivate(
+    path: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<void> {
+    const bucket = this.privateBucket('deletePrivate', path);
+    await this.removeObject(bucket, 'deletePrivate', path, options);
+  }
+
+  /** The private bucket, or a developer error naming the missing option */
+  private privateBucket(operation: string, path = ''): string {
+    if (this.options.privateBucket) return this.options.privateBucket;
+    throw wrapStorageError(
+      new Error(
+        `No private bucket configured: private files need new SupabaseStorageAdapter(client, '${this.bucket}', { privateBucket: '<private bucket>' })`
+      ),
+      'SupabaseStorageAdapter',
+      operation,
+      path
+    );
+  }
+
+  /** Upload `file` to `bucket` (upsert) and return its storage path */
+  private async putObject(
+    bucket: string,
+    operation: string,
+    file: File | Blob,
+    options?: UploadOptions
+  ): Promise<string> {
     if (options?.signal?.aborted) {
       throw wrapStorageError(
         new Error('Upload cancelled'),
         'SupabaseStorageAdapter',
-        'upload',
+        operation,
         ''
       );
     }
@@ -59,37 +149,31 @@ export class SupabaseStorageAdapter implements IStorageAdapter {
         : filename;
 
       const { data, error } = await this.client.storage
-        .from(this.bucket)
+        .from(bucket)
         .upload(uploadPath, file, { upsert: true, cacheControl: '31536000' });
 
       if (error)
         throw wrapStorageError(
           error,
           'SupabaseStorageAdapter',
-          'upload',
+          operation,
           uploadPath
         );
       if (!data)
         throw wrapStorageError(
           new Error('Upload returned no data'),
           'SupabaseStorageAdapter',
-          'upload',
+          operation,
           uploadPath
         );
 
       options?.onProgress?.(100);
-      const {
-        data: { publicUrl },
-      } = this.client.storage.from(this.bucket).getPublicUrl(data.path);
-      return {
-        url: publicUrl,
-        path: data.path,
-      };
+      return data.path;
     } catch (error) {
       throw wrapStorageError(
         error,
         'SupabaseStorageAdapter',
-        'upload',
+        operation,
         options?.storagePath || ''
       );
     }
@@ -99,30 +183,39 @@ export class SupabaseStorageAdapter implements IStorageAdapter {
     urlOrPath: string,
     options?: { signal?: AbortSignal }
   ): Promise<void> {
+    const path: string = urlOrPath.startsWith('http')
+      ? this.pathFromUrl(urlOrPath)
+      : urlOrPath;
+    await this.removeObject(this.bucket, 'delete', path, options, urlOrPath);
+  }
+
+  /** Remove `path` from `bucket` */
+  private async removeObject(
+    bucket: string,
+    operation: string,
+    path: string,
+    options?: { signal?: AbortSignal },
+    label: string = path
+  ): Promise<void> {
     if (options?.signal?.aborted) {
       throw wrapStorageError(
         new Error('Delete cancelled'),
         'SupabaseStorageAdapter',
-        'delete',
-        urlOrPath
+        operation,
+        label
       );
     }
     try {
-      const path: string = urlOrPath.startsWith('http')
-        ? this.pathFromUrl(urlOrPath)
-        : urlOrPath;
-      const { error } = await this.client.storage
-        .from(this.bucket)
-        .remove([path]);
+      const { error } = await this.client.storage.from(bucket).remove([path]);
       if (error)
-        throw wrapStorageError(error, 'SupabaseStorageAdapter', 'delete', path);
+        throw wrapStorageError(
+          error,
+          'SupabaseStorageAdapter',
+          operation,
+          path
+        );
     } catch (error) {
-      throw wrapStorageError(
-        error,
-        'SupabaseStorageAdapter',
-        'delete',
-        urlOrPath
-      );
+      throw wrapStorageError(error, 'SupabaseStorageAdapter', operation, label);
     }
   }
 

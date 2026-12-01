@@ -15,6 +15,7 @@ import { createSchemas, DoNotDevError } from '@donotdev/core';
 import {
   checkConstraintName,
   CHECK_RULES,
+  mapAppRuleReason,
   mapCheckViolation,
   parseCheckConstraintName,
 } from '../common/checkConstraints';
@@ -106,6 +107,27 @@ describe('SupabaseCrudAdapter.bulk — 23514 mapping', () => {
   it('other errors carry no field', async () => {
     const adapter = new SupabaseCrudAdapter(client({ code: '42501', message: 'permission denied' }));
     const result = await adapter.bulk('weight_checks', { deletes: ['p1'] });
-    expect(result.failed).toEqual([{ op: 'delete', id: 'p1', error: 'permission denied' }]);
+    expect(result.failed).toEqual([{ op: 'delete', id: 'p1', error: 'permission denied', code: 'permission-denied' }]);
+  });
+});
+
+describe('app rules raised by the database', () => {
+  it('reads the code of a 23514 / P0001 exception whose message is `<code>[:<detail>]`', () => {
+    expect(mapAppRuleReason({ code: '23514', message: 'publish_blocked:image,price' })).toBe('publish_blocked');
+    expect(mapAppRuleReason({ code: '23514', message: 'routine_product_in_use' })).toBe('routine_product_in_use');
+    expect(mapAppRuleReason({ code: 'P0001', message: 'supply_order_closed' })).toBe('supply_order_closed');
+  });
+
+  it('ignores Postgres sentences and other SQLSTATEs', () => {
+    expect(mapAppRuleReason(violation('weight_checks_weight_grams_range'))).toBeNull();
+    expect(mapAppRuleReason({ code: '42501', message: 'permission_denied' })).toBeNull();
+    expect(mapAppRuleReason({ code: '23514', message: 'Publish blocked' })).toBeNull();
+    expect(mapAppRuleReason(new Error('boom'))).toBeNull();
+  });
+
+  it('bulk: a row refused by an app rule carries its reason, no field', async () => {
+    const adapter = new SupabaseCrudAdapter(client({ code: '23514', message: 'publish_blocked:image' }));
+    const result = await adapter.bulk('weight_checks', { updates: [{ id: 'p1', patch: { status: 'available' } }] }, schemas.create);
+    expect(result.failed).toEqual([{ op: 'update', id: 'p1', error: 'publish_blocked:image', reason: 'publish_blocked' }]);
   });
 });

@@ -173,3 +173,33 @@ export function mapCheckViolation(
     i18nKey: CHECK_RULE_I18N_KEYS[parsed.rule],
   };
 }
+
+/** SQLSTATEs an app rule is raised with: `check_violation` and plpgsql's default `raise_exception`. */
+const APP_RULE_CODES: ReadonlySet<string> = new Set([CHECK_VIOLATION_CODE, 'P0001']);
+
+/** An app rule message: a snake_case code, alone or followed by `:` and its detail. */
+const APP_RULE_MESSAGE = /^([a-z][a-z0-9_]*)(?::|$)/;
+
+/**
+ * Code of an app rule the database refused a write with: a `23514` or `P0001` exception
+ * whose message is `<code>` or `<code>:<detail>` (`RAISE EXCEPTION 'publish_blocked:%', ...
+ * USING ERRCODE = 'check_violation'` → `publish_blocked`). Postgres' own messages (a CHECK
+ * constraint violation, a privilege, a duplicate key) never match: they are sentences.
+ *
+ * @param error - Error returned by PostgREST (`{ code, message }`)
+ * @returns The code, or `null` for any other error
+ *
+ * @example
+ * ```typescript
+ * mapAppRuleReason({ code: '23514', message: 'publish_blocked:image' }); // 'publish_blocked'
+ * ```
+ *
+ * @version 0.1.0
+ * @since 0.3.7
+ * @author AMBROISE PARK Consulting
+ */
+export function mapAppRuleReason(error: unknown): string | null {
+  const code = readString(error, 'code');
+  if (!code || !APP_RULE_CODES.has(code)) return null;
+  return readString(error, 'message')?.match(APP_RULE_MESSAGE)?.[1] ?? null;
+}

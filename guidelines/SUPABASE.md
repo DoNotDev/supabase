@@ -45,6 +45,7 @@ During setup, the wizard detects your entities and generates SQL migrations.
 - Adds technical columns: `id` (uuid, default `gen_random_uuid()`), `user_id`, `created_at`, `updated_at` (with `DEFAULT now()`), `created_by_id`, `updated_by_id`, `status`
 - Enables **Row Level Security (RLS)** and creates policies so rows are scoped by `auth.uid() = user_id`
 - Adds a trigger so `updated_at` is set automatically on every `UPDATE`
+- Adds an audit trigger (`set_audit_fields`, `SECURITY INVOKER`): `updated_by_id = auth.uid()` on every write. A direct PostgREST write (role `anon` / `authenticated`) cannot set creation metadata: INSERT stamps `created_by_id = auth.uid()` and `created_at = now()`, UPDATE keeps the original values. Trusted roles (`service_role`, `SECURITY DEFINER` RPCs, migrations) keep what they write (imports, explicit attribution, erasure)
 
 Output is written to `supabase/migrations/` as a timestamped `.sql` file.
 
@@ -71,6 +72,7 @@ Go to the Supabase Dashboard and configure:
 **Storage** (optional - only if your app uploads files):
 - Storage > Create bucket (e.g. `uploads`)
 - Configure public or RLS policies as needed
+- Private files (file / document fields with `options.fieldSpecific.private: true`): a second bucket with **Public** off (e.g. `private`), storage.objects policies for who may read (SELECT, also required to sign URLs), upload (INSERT + UPDATE, uploads upsert) and delete, and `new SupabaseStorageAdapter(supabase, 'uploads', { privateBucket: 'private' })`. Private files are read through short-lived signed URLs only.
 
 ---
 
@@ -166,7 +168,7 @@ const result = await crudAdapter.bulk('products', {
 - Partial success: rows that are written stay written; rows that are not are returned in `failed` with the reason (no rollback).
 - Requests: deletes `.delete().in(id, ids)`, inserts one array insert, updates grouped by identical patch (`.update(patch).in(id, ids)`; one value on N rows = one request). Ids chunked by 100, 6 requests in flight.
 - Rows RLS skips or that do not exist are not returned by the write and are reported failed ("affected 0 rows"), like `update()` / `delete()`.
-- Session required (nothing written without one); `createdById` / `updatedById` stamped; timestamps left to the DB; camelCase → snake_case mapping as for single-row writes.
+- Session required for updates and deletes (nothing written without one); inserts alone run without a session as guest creates (see "Guest Writes and the Create Rate Limit"); `createdById` / `updatedById` stamped when signed in; timestamps left to the DB; camelCase → snake_case mapping as for single-row writes. Failed rows carry `code` when the database refused them (`permission-denied`) or the create rate limit did (`rate-limit-exceeded`).
 - Id collisions (same id in `updates` + `deletes`, or `inserts` + `updates`) reject up-front with `BulkCollisionError` before any write. Empty bulk (`{}`) is a no-op.
 
 Server side, `createSupabaseCrudFunctions` still registers a `bulk_${collection}` edge handler (transactional, `crud_bulk` RPC migration) for server code that needs one transaction; the client adapter does not use it. The handler reads the stored status of each updated row before the RPC (it picks the patch's schema) and passes it as `p_expected_statuses`; `crud_bulk` locks the rows and rejects the whole bulk (`unavailable`, nothing written) when a status changed in between. Needs migration `20250101000006_crud_bulk_status_guard.sql` (5-argument `crud_bulk`, also fixes updates/deletes on `uuid` ids); apps created before it copy it from `packages/cli/templates/functions-supabase/supabase/migrations/`.
@@ -265,6 +267,10 @@ dndev deploy
 
 ---
 
+### Chatbot (`@donotdev/ai`)
+
+The decision-tree bot stores its documents, releases and turns through the CRUD layer only: three framework entities (`@donotdev/ai/entities`) that `dn generate sql` / `dn setup supabase` include when the app config has `ai.chatbot` (row audience `{ role, tier }` on releases, guest creates with a create rate limit on turns, generated like any entity). This package ships nothing chatbot-specific; the bot's typed-text router is the `chatbot-route` Edge Function (`createChatRouteFunction`, `@donotdev/functions/supabase`), called through the callable provider. Setup: `packages/features/ai/guidelines/CHATBOT.md` §11.
+
 ## Adapter Behavior (DB-Managed Timestamps)
 
 Tables use **snake_case** column names and **timestamptz** for `created_at` / `updated_at`. The framework expects **camelCase** and **ISO date strings** in the app.
@@ -277,6 +283,14 @@ The **Supabase CRUD adapter** handles this automatically:
 | **Write** (add, set, update) | The adapter does **not** send `createdAt` / `updatedAt` (or snake equivalents). The database sets them via `DEFAULT now()` and the `updated_at` trigger. |
 
 You never set timestamps in app code - the DB owns them.
+
+## Guest Writes and the Create Rate Limit
+
+- **Guest creates.** An entity with `access.create: 'guest'` accepts rows from visitors without a session: `add()` and insert-only `bulk()` do not refuse them client-side, row-level security decides. The generated SQL (`dn generate sql`) revokes `INSERT` from `anon` on every table and grants it back on guest-create entities only, for `id` and the writable columns (never `created_*` / `updated_*`: the audit trigger stamps them, `created_by_id` stays NULL). The adapter mints the id and does not read the row back (a guest may not read what they create; RETURNING needs the select policy): `add()` returns the id and the written values. `set`, `update`, `delete` and bulk updates / deletes still need a session.
+- **No read-back of rows the caller may not read.** A signed-in create reads the row back only when the caller may read it (`access.read`, and below admin a visible status and no row audience); otherwise it inserts without read-back, like a guest (RETURNING a row the select policy hides fails the whole insert with `42501`). `add()` then returns the minted id and the written values.
+- **Create rate limit.** `rateLimit: { create: { max, windowSeconds } }` on the entity: a generated `BEFORE INSERT` trigger (`public.dndev_create_rate_limit`) counts each created row in the framework's `public.rate_limit_check`, per login (`<table>:create:uid:<id>`), else per client IP (`<table>:create:ip:<ip>`: rightmost `x-forwarded-for`, then `cf-connecting-ip`, then `unknown`). `max` rows pass per window; the next insert fails with SQLSTATE `PT429` (HTTP 429). Only `anon` / `authenticated` requests count; server code (service key, migrations) is not limited. Needs migrations `20250101000001_rate_limits.sql` and `20250101000007_rate_limit_check.sql` (functions-supabase templates); without them inserts into the table fail.
+- **Errors, by code.** Postgres `42501` (row-level security or a privilege refused the write) → `DoNotDevError` `permission-denied`; `PT429` → `rate-limit-exceeded` (`ERROR_CODES.RATE_LIMIT_EXCEEDED`); `23505` (duplicate of a unique key: the generated `uniqueKeys` indexes, any unique constraint) → `already-exists` (`ERROR_CODES.ALREADY_EXISTS`); the database error stays in `details.originalError` / `originalMessage`. Bulk failures carry the same `code`.
+- **Rows per role and tier** (`access.rowAudience`) are generated into the select policy from the session claims (`app_metadata.role`, `app_metadata.subscription`): see the CRUD guide and `docs/architecture/CRUD_AND_ENTITIES.md` ("Row Audience").
 
 ---
 

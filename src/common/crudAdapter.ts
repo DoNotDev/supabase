@@ -13,6 +13,18 @@
  * `add()` injects these from the active Supabase session (stored as created_by_id/updated_by_id in DB).
  * The adapter's field mapper converts app ↔ backend names at the boundary only.
  *
+ * **Guest creates:** `add()` and insert-only `bulk()` run without a session: row-level security
+ * and anon's privileges decide (generated SQL: only entities with `access.create: 'guest'`).
+ * Ids are minted client-side and the rows are not read back. `set` / `update` / `delete` and
+ * bulk updates / deletes still need a session. A refused write is `permission-denied`
+ * (Postgres `42501`), the entity's create rate limit `rate-limit-exceeded` (`PT429`), a
+ * duplicate unique key `already-exists` (`23505`).
+ *
+ * **No read-back of unreadable rows:** a signed-in `add()` / insert-only `bulk()` reads the
+ * created row back only when the caller may read it (entity `access.read`, hidden statuses
+ * and row audience below admin); otherwise it inserts like a guest (minted id, written
+ * values returned), since RETURNING a row the select policy hides fails the insert (`42501`).
+ *
  * **Field mapping (single boundary):**
  * Write paths convert app field names to backend column names (snake_case) via blind camelToSnake.
  * Read paths use an entity-aware mapper that preserves entity field names as defined in the schema
@@ -45,7 +57,12 @@ import {
   CRUD_OPERATORS,
   ERROR_CODES,
   filterVisibleFields,
+  getEntityByCollection,
   getVisibleFields,
+  hasRoleAccess,
+  DEFAULT_STATUS_VALUE,
+  HIDDEN_STATUSES,
+  USER_ROLES,
 } from '@donotdev/core';
 import type {
   BulkFailure,
@@ -59,10 +76,11 @@ import type {
   CollectionSubscriptionCallback,
   CrudOperationOptions,
   dndevSchema,
+  ErrorCode,
 } from '@donotdev/core';
 import type { UserRole } from '@donotdev/core';
 
-import { mapCheckViolation } from './checkConstraints';
+import { mapAppRuleReason, mapCheckViolation } from './checkConstraints';
 import type { CheckViolation } from './checkConstraints';
 import {
   createEntityAwareMapper,
@@ -123,6 +141,27 @@ function errorMessage(err: unknown): string {
     return String(err.message);
   }
   return String(err);
+}
+
+/**
+ * Postgres / PostgREST error codes the adapter maps to a framework code (read from the
+ * error's `code`, never its message): `42501` insufficient privilege (row-level security
+ * refused the row, or a table / column privilege, e.g. a guest write the entity does not
+ * allow); `PT429` the generated create rate limit (`Entity.rateLimit.create`, PostgREST
+ * HTTP 429); `23505` unique violation (a generated `uniqueKeys` index, or any unique
+ * constraint) → `already-exists`, the code the CRUD functions' unique-key check throws.
+ */
+const MAPPED_DB_ERROR_CODES: Readonly<Record<string, ErrorCode>> = {
+  '42501': ERROR_CODES.PERMISSION_DENIED,
+  PT429: ERROR_CODES.RATE_LIMIT_EXCEEDED,
+  '23505': ERROR_CODES.ALREADY_EXISTS,
+};
+
+/** Framework code of a write error per {@link MAPPED_DB_ERROR_CODES}, else null. */
+function mappedErrorCode(err: unknown): ErrorCode | null {
+  if (!err || typeof err !== 'object' || !('code' in err)) return null;
+  const code = err.code;
+  return typeof code === 'string' ? (MAPPED_DB_ERROR_CODES[code] ?? null) : null;
 }
 
 /** Strip timestamp fields so the DB sets them (DEFAULT now() / trigger). */
@@ -324,6 +363,13 @@ function decodeJwtPayload(
   }
 }
 
+/**
+ * Base columns a signed-out visitor's read selects besides the guest fields: `updated_at`
+ * (sitemap `lastmod`). `id` and `status` come with every select. Mirrors the `anon` column
+ * privileges of the SQL generator (`ANON_BASE_COLUMNS`, packages/tooling sql-generator.ts).
+ */
+const PUBLIC_READER_BASE_COLUMNS = ['updated_at'] as const;
+
 /** Short-lived role cache (30s) — avoids a getSession() call on every read/query. */
 interface RoleCache {
   role: UserRole;
@@ -332,8 +378,19 @@ interface RoleCache {
 
 export class SupabaseCrudAdapter implements ICrudAdapter {
   /**
-   * Supabase enforces field-level and row-level security at the Postgres layer via RLS
-   * and column-level grants. The framework visibility gate is not needed here.
+   * The database decides what leaves Postgres, so the framework visibility gate is
+   * bypassed. What the generated SQL (`dndev setup supabase`) enforces, exactly:
+   * - **Rows:** RLS on every table (access roles, hidden statuses for non-admins, the row
+   *   audience `access.rowAudience`: rows of the caller's role / tier only, below admin).
+   * - **Guest inserts:** `anon` inserts only into `access.create: 'guest'` entities, only the
+   *   id and the writable columns; a create rate limit (`rateLimit.create`) is a trigger.
+   * - **Columns for `anon`:** on a guest-readable entity, `anon` selects only `id`,
+   *   `status`, `updated_at` and the `guest` fields (column privileges).
+   * - **Columns for `authenticated`: not restricted.** Users and admins share that role:
+   *   a caller who can read a row through PostgREST can select every column of it,
+   *   `admin` / `technical` / `hidden` fields included. The column choice this adapter
+   *   makes per role (`buildSelectColumns`) is a projection, not a protection; the
+   *   generator warns about such fields. Keep secrets in a table the caller cannot read.
    *
    * **Required:** RLS must be enabled on every table this adapter accesses.
    * Without RLS, authenticated users can read all rows and columns.
@@ -342,10 +399,9 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
    * ALTER TABLE your_table ENABLE ROW LEVEL SECURITY;
    * -- Row-level: users see only their own rows
    * CREATE POLICY "read_own" ON your_table FOR SELECT USING (auth.uid() = user_id);
-   * -- Field-level: restrict columns per role
+   * -- Columns for anon (generated for guest-readable entities)
    * REVOKE SELECT ON your_table FROM anon;
-   * GRANT SELECT (id, public_col) ON your_table TO anon;
-   * GRANT SELECT ON your_table TO authenticated;
+   * GRANT SELECT (id, status, updated_at, public_col) ON your_table TO anon;
    * ```
    */
   readonly dbLevelSecurity = true;
@@ -429,7 +485,11 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
    * Error of a failed single-row write. A Postgres `23514` violation of a generated
    * CHECK constraint (`<table>_<column>_<rule>`) becomes a `validation-failed`
    * error naming the entity field and the i18n key of the client message
-   * (`details: { field, rule, constraint, i18nKey }`); anything else is wrapped as usual.
+   * (`details: { field, rule, constraint, i18nKey }`). Postgres `42501` (row-level security
+   * or a privilege refused the write) becomes `permission-denied`, `PT429` (create rate
+   * limit) `rate-limit-exceeded`, `23505` (unique key) `already-exists`
+   * ({@link MAPPED_DB_ERROR_CODES}), the database error kept in
+   * `details.originalError` / `originalMessage`; anything else is wrapped as usual.
    */
   private writeError(
     error: unknown,
@@ -440,7 +500,16 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
   ): DoNotDevError {
     const violation = this.checkViolation(error, collection, schema);
     if (!violation) {
-      return wrapCrudError(error, 'SupabaseCrudAdapter', operation, collection, id);
+      const code = mappedErrorCode(error);
+      if (!code) return wrapCrudError(error, 'SupabaseCrudAdapter', operation, collection, id);
+      return new DoNotDevError('Request failed.', code, {
+        source: 'api',
+        details: {
+          context: `SupabaseCrudAdapter.${operation}(${collection}${id ? `, ${id}` : ''})`,
+          originalMessage: errorMessage(error),
+          originalError: error,
+        },
+      });
     }
     return new DoNotDevError('Validation failed.', ERROR_CODES.VALIDATION_FAILED, {
       source: 'validation',
@@ -474,18 +543,25 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
 
   /**
    * A bulk row that was not written because of `error`: a generated CHECK violation
-   * also names the entity field and the i18n key of the client message.
+   * also names the entity field and the i18n key of the client message; a refused write
+   * (`42501`), the create rate limit (`PT429`) or a duplicate unique key (`23505`) carries its
+   * framework `code`; an app rule (`publish_blocked:image`, {@link mapAppRuleReason}) its
+   * `reason`.
    */
   private bulkFailure(
-    failure: Omit<BulkFailure, 'error' | 'field' | 'i18nKey'>,
+    failure: Omit<BulkFailure, 'error' | 'field' | 'i18nKey' | 'code'>,
     error: unknown,
     collection: string,
     schema?: dndevSchema<unknown>
   ): BulkFailure {
     const violation = this.checkViolation(error, collection, schema);
-    return violation
-      ? { ...failure, error: errorMessage(error), field: violation.field, i18nKey: violation.i18nKey }
-      : { ...failure, error: errorMessage(error) };
+    if (violation) {
+      return { ...failure, error: errorMessage(error), field: violation.field, i18nKey: violation.i18nKey };
+    }
+    const code = mappedErrorCode(error);
+    if (code) return { ...failure, error: errorMessage(error), code };
+    const reason = mapAppRuleReason(error);
+    return reason ? { ...failure, error: errorMessage(error), reason } : { ...failure, error: errorMessage(error) };
   }
 
   /**
@@ -532,8 +608,10 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
 
   /**
    * Build a PostgREST select string from visible fields for the current role.
-   * Always includes idColumn and status (needed for hidden-status logic).
-   * Falls back to '*' if schema is unavailable or getVisibleFields returns empty.
+   * Always includes idColumn and status (needed for hidden-status logic), so a role that
+   * sees no field still selects `id,status`: never `*`, which a role with column
+   * privileges (`anon` on a guest-readable generated table) may not select.
+   * `*` only without a schema (no visibility to project from): the database then decides.
    */
   private buildSelectColumns(
     collection: string,
@@ -541,20 +619,15 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     role: UserRole
   ): string {
     if (!schema) return '*';
-    try {
-      const appFields = getVisibleFields(schema, role);
-      if (appFields.length === 0) return '*';
-      // Map app-level field names to backend column names
-      const cols = new Set(appFields.map((f) => this.mapper.toBackendField(f)));
-      // Always include id + status (required for framework logic)
-      cols.add(this.idColumn);
-      cols.add('status');
-      const missing = this.missingTranslationColumns.get(collection);
-      if (missing) for (const col of missing) cols.delete(col);
-      return Array.from(cols).join(',');
-    } catch {
-      return '*';
-    }
+    const appFields = getVisibleFields(schema, role);
+    // Map app-level field names to backend column names
+    const cols = new Set(appFields.map((f) => this.mapper.toBackendField(f)));
+    // Always include id + status (required for framework logic)
+    cols.add(this.idColumn);
+    cols.add('status');
+    const missing = this.missingTranslationColumns.get(collection);
+    if (missing) for (const col of missing) cols.delete(col);
+    return Array.from(cols).join(',');
   }
 
   /**
@@ -662,32 +735,19 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
       : data;
     const payload = stripTimestampFields(entityRecord(validated));
 
-    // Require authenticated session for writes — same as Firebase; avoids orphaned rows and RLS bypass.
-    let userId: string | undefined;
-    try {
-      const { data: sessionData } = await this.client.auth.getSession();
-      userId = sessionData?.session?.user?.id;
-    } catch (err) {
-      throw wrapCrudError(
-        err instanceof Error ? err : new Error(String(err)),
-        'SupabaseCrudAdapter',
-        'add',
-        collection
-      );
-    }
-    if (!userId) {
-      throw wrapCrudError(
-        new Error('Authentication required for this operation'),
-        'SupabaseCrudAdapter',
-        'add',
-        collection
-      );
-    }
+    // No session: a guest create. The database decides (dbLevelSecurity): the generated
+    // insert policy and anon's insert privileges allow it only when access.create is guest.
+    const userId = await this.sessionUserId('add', collection);
+    if (!userId) return this.addWithoutReadBack(collection, payload, schema, options);
     const payloadWithMeta = {
       ...payload,
       createdById: userId,
       updatedById: userId,
     };
+    // A row the caller may not read cannot be read back (RETURNING needs the select policy)
+    if (!(await this.readsBackCreated(collection, [payload]))) {
+      return this.addWithoutReadBack(collection, payloadWithMeta, schema, options);
+    }
     const insertPayload = this.mapper.toBackendKeys(payloadWithMeta);
 
     const { data: inserted, error } = await this.client
@@ -712,6 +772,51 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
 
     const out = await this.storedRow(inserted, options?.readSchema);
     return { id: String(out.id), data: out };
+  }
+
+  /**
+   * True when the caller may read the rows they create, so the insert can return them
+   * (RETURNING must pass the select policy, else Postgres refuses the whole insert with
+   * `42501`). Read from the entity registered for `collection` (`getEntityByCollection`):
+   * false when the caller's role is below `access.read`, or, below admin, when a row is
+   * written in a hidden status (draft / deleted) or the entity has a row audience (the
+   * generated select policy may filter it). No registered entity: true (unchanged behaviour).
+   */
+  private async readsBackCreated(
+    collection: string,
+    rows: ReadonlyArray<Record<string, unknown>>
+  ): Promise<boolean> {
+    const entity = getEntityByCollection(collection);
+    if (!entity) return true;
+    const role = await this.getUserRole();
+    if (!hasRoleAccess(role, entity.access.read)) return false;
+    if (hasRoleAccess(role, USER_ROLES.ADMIN)) return true;
+    if (entity.access.rowAudience) return false;
+    const hidden: readonly string[] = HIDDEN_STATUSES;
+    return rows.every((row) => !hidden.includes(String(row.status ?? DEFAULT_STATUS_VALUE)));
+  }
+
+  /**
+   * `add` without reading the row back: without a session (guest create), or when the caller
+   * may not read what they create ({@link readsBackCreated}). Row-level security and the
+   * privileges decide (the generated SQL lets anon insert only into entities whose
+   * `access.create` is `guest`, only the id and the writable columns); a refusal is a
+   * `permission-denied` error, the create rate limit a `rate-limit-exceeded` one
+   * ({@link writeError}). The id is minted here and the result is the written values (no
+   * database defaults), filtered for the caller's role. A guest sends no `createdById`: the
+   * audit trigger leaves it NULL for anon.
+   */
+  private async addWithoutReadBack(
+    collection: string,
+    payload: Record<string, unknown>,
+    schema: dndevSchema<unknown> | undefined,
+    options: CrudOperationOptions | undefined
+  ): Promise<{ id: string; data: Record<string, unknown> }> {
+    const id = crypto.randomUUID();
+    const row = { ...this.mapper.toBackendKeys(payload), [this.idColumn]: id };
+    const { error } = await this.client.from(collection).insert(row);
+    if (error) throw this.writeError(error, 'add', collection, schema);
+    return { id, data: await this.storedRow(row, options?.readSchema) };
   }
 
   async set<T>(
@@ -920,7 +1025,13 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
    * `createdById` / `updatedById` stamping match the single-row methods.
    *
    * @throws {BulkCollisionError} an id in two buckets — before any network call.
-   * @throws {DoNotDevError} no authenticated session (nothing attempted).
+   * Without a session, inserts alone run as guest creates (ids minted here, rows not read
+   * back, the database decides; a refused chunk's rows carry `code: 'permission-denied'`, the
+   * create rate limit `code: 'rate-limit-exceeded'`). Signed in, inserted rows are read back
+   * for their ids only when the caller may read them (`readsBackCreated`); else ids are
+   * minted here, as for guests.
+   *
+   * @throws {DoNotDevError} no authenticated session with updates or deletes (nothing attempted).
    *
    * @example
    * ```typescript
@@ -957,11 +1068,20 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
       return { insertedIds: [], updatedIds: [], deletedIds: [], failed: [] };
     }
 
-    // 3. Same security boundary as the single-row writes: a session is required.
-    const userId = await this.requireSessionUserId('bulk', collection);
+    // 3. Same security boundary as the single-row writes: updates and deletes need a
+    // session; inserts alone may run without one (guest creates, like add(): the database
+    // decides, ids minted here, rows not read back).
+    const userId =
+      updates.length === 0 && deletes.length === 0
+        ? await this.sessionUserId('bulk', collection)
+        : await this.requireSessionUserId('bulk', collection);
 
     const failed: BulkFailure[] = [];
     const tasks: Array<() => Promise<void>> = [];
+    // Inserted rows are read back (their ids) only when the caller may read them; else ids
+    // are minted here (RETURNING needs the select policy, see readsBackCreated)
+    const readBack =
+      userId !== undefined && inserts.length > 0 && (await this.readsBackCreated(collection, inserts));
 
     // 4. Inserts — validate per row, then one array insert per chunk.
     const insertRows: Array<{ index: number; row: Record<string, unknown> }> = [];
@@ -972,11 +1092,13 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
           : row;
         insertRows.push({
           index,
-          row: this.mapper.toBackendKeys({
-            ...stripTimestampFields(validated),
-            createdById: userId,
-            updatedById: userId,
-          }),
+          row: {
+            ...this.mapper.toBackendKeys({
+              ...stripTimestampFields(validated),
+              ...(userId && { createdById: userId, updatedById: userId }),
+            }),
+            ...(!readBack && { [this.idColumn]: crypto.randomUUID() }),
+          },
         });
       } catch (err) {
         failed.push({ op: 'insert', index, error: errorMessage(err) });
@@ -984,6 +1106,26 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     });
     const insertedByIndex = new Map<number, string>();
     for (const chunk of chunked(insertRows, BULK_CHUNK_SIZE)) {
+      if (!readBack) {
+        // No RETURNING (guest, or rows the caller may not read): the minted ids
+        tasks.push(async () => {
+          const { error } = await this.client
+            .from(collection)
+            .insert(chunk.map((c) => c.row))
+            .then(
+              (res) => res,
+              (thrown: unknown) => ({ error: thrown })
+            );
+          if (error) {
+            chunk.forEach((c) =>
+              failed.push(this.bulkFailure({ op: 'insert', index: c.index }, error, collection, schema))
+            );
+            return;
+          }
+          chunk.forEach((c) => insertedByIndex.set(c.index, String(c.row[this.idColumn])));
+        });
+        continue;
+      }
       tasks.push(async () => {
         const { data, error } = await this.client
           .from(collection)
@@ -1119,18 +1261,7 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     operation: string,
     collection: string
   ): Promise<string> {
-    let userId: string | undefined;
-    try {
-      const { data: sessionData } = await this.client.auth.getSession();
-      userId = sessionData?.session?.user?.id;
-    } catch (err) {
-      throw wrapCrudError(
-        err instanceof Error ? err : new Error(String(err)),
-        'SupabaseCrudAdapter',
-        operation,
-        collection
-      );
-    }
+    const userId = await this.sessionUserId(operation, collection);
     if (!userId) {
       throw wrapCrudError(
         new Error('Authentication required for this operation'),
@@ -1140,6 +1271,24 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
       );
     }
     return userId;
+  }
+
+  /** Session user id, undefined without a session; a failing session read is a wrapped error. */
+  private async sessionUserId(
+    operation: string,
+    collection: string
+  ): Promise<string | undefined> {
+    try {
+      const { data: sessionData } = await this.client.auth.getSession();
+      return sessionData?.session?.user?.id;
+    } catch (err) {
+      throw wrapCrudError(
+        err instanceof Error ? err : new Error(String(err)),
+        'SupabaseCrudAdapter',
+        operation,
+        collection
+      );
+    }
   }
 
   async query<T>(
@@ -1159,8 +1308,10 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
   /**
    * {@link query} for a resolved requester role. With a role (and a schema): the columns
    * that role may read are selected and each row is filtered by field visibility. Without
-   * one (`null`): every column RLS returns (`select=*`), unfiltered, keyed by the schema's
-   * entity field names when a schema is given (`SupabasePublicReader`), else camelCased.
+   * one (`null`, `SupabasePublicReader`): a signed-out visitor's columns (the guest fields,
+   * `id`, `status`, `updated_at`: the `anon` column privileges the SQL generator grants),
+   * unfiltered, keyed by the schema's entity field names; without a schema every column
+   * (`select=*`), camelCased.
    *
    * @param queryRole - Requester role deciding columns and visibility; `null`: none
    * @param collection - Table
@@ -1180,10 +1331,13 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     if (operationOptions?.signal?.aborted) {
       throw new Error('Operation cancelled');
     }
-    const selectCols =
-      schema && queryRole
+    // No role (SupabasePublicReader): a signed-out visitor's columns, never `*` (`anon` has
+    // column privileges on generated guest-readable tables).
+    const selectCols = !schema
+      ? '*'
+      : queryRole
         ? this.buildSelectColumns(collection, schema, queryRole)
-        : '*';
+        : [this.buildSelectColumns(collection, schema, 'guest'), ...PUBLIC_READER_BASE_COLUMNS].join(',');
 
     let q = toFilterBuilder(
       this.asRequester(

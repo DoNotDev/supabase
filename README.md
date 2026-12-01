@@ -201,9 +201,18 @@ const supabase = createClient(
 configureProviders({
   crud: new SupabaseCrudAdapter(supabase),
   auth: new SupabaseAuth(supabase),
-  storage: new SupabaseStorageAdapter(supabase, 'your-bucket'),
+  // privateBucket: only for file fields with fieldSpecific.private (bucket public = false)
+  storage: new SupabaseStorageAdapter(supabase, 'your-bucket', {
+    privateBucket: 'your-private-bucket',
+  }),
 });
 ```
+
+Private files (`fieldSpecific.private: true` on `file` / `files` / `document` / `documents`
+fields) go to `privateBucket` and are read through signed URLs (`createSignedUrl`, 60 s,
+requested when the user opens the file). Signing needs a SELECT policy on that bucket for
+the reader; uploads (upsert) need INSERT + UPDATE (+ SELECT), deletes DELETE. Without
+`privateBucket`, private uploads throw.
 
 ### Server
 
@@ -242,7 +251,7 @@ configureProviders({
 | Storage (upload, delete, get URL) | Full support |
 | Server auth (token verification, custom claims) | Full support |
 | Account linking | Supported via `linkIdentity()` |
-| Field-level visibility | Adapter selects only visible columns per role |
+| Field-level visibility | Adapter selects only visible columns per role (a projection). Database-enforced for `anon` only: generated column privileges (guest fields + `id`, `status`, `updated_at` of guest-readable entities). Signed-in callers can select every column of a row they may read |
 | Hidden status filtering | RLS blocks draft/deleted from non-admin SELECT |
 
 ## Known Limitations
