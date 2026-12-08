@@ -15,6 +15,7 @@ export { SupabaseServerAuthAdapter, createServerClient } from './authAdapter';
 export { createPublicServerClient } from './publicClient';
 export { SupabasePublicReader } from './publicReader';
 export { SupabaseCrudAdapter } from '../common/crudAdapter';
+export { applyWhereClause, type WhereClauseBuilder } from '../common/whereClause';
 export { readSupabaseSessionCookie } from '../common/sessionCookie';
 export {
   hasSupabaseSessionCookie,

@@ -37,7 +37,11 @@ function client(error: unknown) {
   chain.single = async () => result;
   chain.then = (ok: (v: unknown) => unknown) => Promise.resolve(result).then(ok);
   const auth = {
-    getSession: vi.fn(async () => ({ data: { session: { user: { id: 'u1' } } }, error: null })),
+    // An admin session: the writes pass the client write check and reach the (failing) database
+    getSession: vi.fn(async () => ({
+      data: { session: { user: { id: 'u1', app_metadata: { role: 'admin' } } } },
+      error: null,
+    })),
     onAuthStateChange: vi.fn(() => ({ data: { subscription: { unsubscribe: vi.fn() } } })),
   };
   return { from: vi.fn(() => chain), auth } as unknown as SupabaseClient;

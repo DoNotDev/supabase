@@ -64,7 +64,7 @@ describe('SupabaseStorageAdapter — IStorageAdapter contract', () => {
 
   beforeEach(() => {
     client = createMockSupabaseClient();
-    adapter = new SupabaseStorageAdapter(client, 'uploads');
+    adapter = new SupabaseStorageAdapter(client);
   });
 
   it('satisfies IStorageAdapter type', () => {
@@ -138,7 +138,7 @@ describe('SupabaseStorageAdapter — IStorageAdapter contract', () => {
 
   it('upload() propagates storage error', async () => {
     const failingClient = createMockSupabaseClient({ uploadRejects: true });
-    const failingAdapter = new SupabaseStorageAdapter(failingClient, 'uploads');
+    const failingAdapter = new SupabaseStorageAdapter(failingClient);
     const file = new File(['x'], 'x.txt');
     await expect(failingAdapter.upload(file)).rejects.toThrow();
   });
@@ -149,11 +149,9 @@ describe('SupabaseStorageAdapter — private files', () => {
     // why: the mock's from() returns the same bucket ref for every bucket
     (client.storage.from as ReturnType<typeof vi.fn>)('any');
 
-  it('uploadPrivate() stores in the private bucket and returns the path only', async () => {
+  it('uploadPrivate() stores in the default private bucket and returns the path only', async () => {
     const client = createMockSupabaseClient();
-    const adapter = new SupabaseStorageAdapter(client, 'uploads', {
-      privateBucket: 'private',
-    });
+    const adapter = new SupabaseStorageAdapter(client);
     const file = new File(['proof'], 'proof.pdf', { type: 'application/pdf' });
 
     const result = await adapter.uploadPrivate(file, {
@@ -169,9 +167,7 @@ describe('SupabaseStorageAdapter — private files', () => {
 
   it('getSignedUrl() signs the path in the private bucket with the given lifetime', async () => {
     const client = createMockSupabaseClient();
-    const adapter = new SupabaseStorageAdapter(client, 'uploads', {
-      privateBucket: 'private',
-    });
+    const adapter = new SupabaseStorageAdapter(client);
 
     const url = await adapter.getSignedUrl('stock/p.pdf', 60);
 
@@ -189,9 +185,7 @@ describe('SupabaseStorageAdapter — private files', () => {
       data: null,
       error: new Error('Object not found'),
     });
-    const adapter = new SupabaseStorageAdapter(client, 'uploads', {
-      privateBucket: 'private',
-    });
+    const adapter = new SupabaseStorageAdapter(client);
 
     await expect(adapter.getSignedUrl('stock/p.pdf', 60)).rejects.toThrow(
       /getSignedUrl/
@@ -200,9 +194,7 @@ describe('SupabaseStorageAdapter — private files', () => {
 
   it('deletePrivate() removes the path from the private bucket', async () => {
     const client = createMockSupabaseClient();
-    const adapter = new SupabaseStorageAdapter(client, 'uploads', {
-      privateBucket: 'private',
-    });
+    const adapter = new SupabaseStorageAdapter(client);
 
     await adapter.deletePrivate('stock/p.pdf');
 
@@ -210,18 +202,54 @@ describe('SupabaseStorageAdapter — private files', () => {
     expect(bucketOf(client).remove).toHaveBeenCalledWith(['stock/p.pdf']);
   });
 
-  it('fails loud without a private bucket (never stores a private file publicly)', async () => {
+  it('uploads to the bucket the field names, the default bucket otherwise', async () => {
     const client = createMockSupabaseClient();
-    const adapter = new SupabaseStorageAdapter(client, 'uploads');
-    const file = new File(['proof'], 'proof.pdf');
+    const adapter = new SupabaseStorageAdapter(client);
+    const file = new File(['x'], 'a.webp', { type: 'image/webp' });
 
-    await expect(adapter.uploadPrivate(file)).rejects.toThrow(/privateBucket/);
-    await expect(adapter.getSignedUrl('a.pdf', 60)).rejects.toThrow(
-      /privateBucket/
+    await adapter.upload(file, { bucket: 'apartments' });
+    expect(client.storage.from).toHaveBeenCalledWith('apartments');
+    expect(client.storage.from).not.toHaveBeenCalledWith('uploads');
+
+    await adapter.upload(file);
+    expect(client.storage.from).toHaveBeenCalledWith('uploads');
+  });
+
+  it('delete() removes from the bucket the URL names, a path from options.bucket', async () => {
+    const client = createMockSupabaseClient();
+    const adapter = new SupabaseStorageAdapter(client);
+
+    await adapter.delete(
+      'https://mock.supabase.co/storage/v1/object/public/apartments/a%20b_full.webp'
     );
-    await expect(adapter.deletePrivate('a.pdf')).rejects.toThrow(
-      /privateBucket/
-    );
-    expect(bucketOf(client).upload).not.toHaveBeenCalled();
+    expect(client.storage.from).toHaveBeenLastCalledWith('apartments');
+    expect(bucketOf(client).remove).toHaveBeenLastCalledWith(['a b_full.webp']);
+
+    await adapter.delete('x/a_thumb.webp', { bucket: 'apartments' });
+    expect(client.storage.from).toHaveBeenLastCalledWith('apartments');
+    expect(bucketOf(client).remove).toHaveBeenLastCalledWith(['x/a_thumb.webp']);
+  });
+
+  it('rejects a bucket given to the constructor (the field names it)', () => {
+    const client = createMockSupabaseClient();
+    // why: the 0.4 / 0.5 signatures, as an app upgrading without changing its providers file calls them
+    const legacy = SupabaseStorageAdapter as unknown as new (c: unknown, b: unknown) => unknown;
+    expect(() => new legacy(client, 'apartments')).toThrow(/fieldSpecific\.bucket/);
+    expect(() => new legacy(client, { privateBucket: 'private' })).toThrow(/fieldSpecific\.bucket/);
+  });
+
+  it('private files: upload, sign and delete in the bucket the field names', async () => {
+    const client = createMockSupabaseClient();
+    const adapter = new SupabaseStorageAdapter(client);
+    const bucket = 'apartment-documents';
+
+    await adapter.uploadPrivate(new File(['p'], 'p.pdf'), { bucket, filename: 'p.pdf' });
+    expect(client.storage.from).toHaveBeenLastCalledWith(bucket);
+    await adapter.getSignedUrl('p.pdf', 60, { bucket });
+    expect(client.storage.from).toHaveBeenLastCalledWith(bucket);
+    await adapter.deletePrivate('p.pdf', { bucket });
+    expect(client.storage.from).toHaveBeenLastCalledWith(bucket);
+    expect(client.storage.from).not.toHaveBeenCalledWith('private');
+    expect(bucketOf(client).getPublicUrl).not.toHaveBeenCalled();
   });
 });

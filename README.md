@@ -80,39 +80,8 @@ Set the **callback URL** shown in the Supabase Dashboard as the redirect URI in 
 
 ### 3. Storage (FREE — 1 GB included)
 
-#### What to automate (TODO — not yet in `dndev setup supabase`)
-Storage buckets should be auto-created from entity field types. Any entity with `image`, `images`, `file`, `files`, `document`, or `documents` fields needs a storage bucket.
-
-**Default bucket structure:**
-```
-uploads/          → default bucket (public or private per entity access)
-  {collection}/   → folder per entity (e.g. uploads/apartments/)
-    {id}/         → folder per document
-```
-
-**SQL to create buckets + policies** (should be generated):
-```sql
--- Public bucket (for entities with read: 'guest')
-INSERT INTO storage.buckets (id, name, public) VALUES ('uploads', 'uploads', true)
-ON CONFLICT (id) DO NOTHING;
-
--- Upload policy: authenticated users can upload
-CREATE POLICY "auth_upload" ON storage.objects FOR INSERT
-  TO authenticated WITH CHECK (bucket_id = 'uploads');
-
--- Read policy: public access (matches entity read: 'guest')
-CREATE POLICY "public_read" ON storage.objects FOR SELECT
-  USING (bucket_id = 'uploads');
-
--- Delete policy: owner or admin can delete
-CREATE POLICY "owner_delete" ON storage.objects FOR DELETE
-  TO authenticated USING (
-    bucket_id = 'uploads' AND (
-      auth.uid()::text = (storage.foldername(name))[2]
-      OR (auth.jwt()->'app_metadata'->>'role') IN ('admin', 'super')
-    )
-  );
-```
+#### Generated from the entities
+The entity SQL writes a bucket and its storage.objects policies for every public upload field (`image`, `images`, `file`, `files`, `document`, `documents`): bucket from `options.fieldSpecific.bucket` (default `uploads`), size limit and types from the field, writers from the field's `editable` and the entity's `access`. Private files keep hand-written rules. Details: Supabase guideline, "Storage Rules (generated)".
 
 ### 4. Edge Functions (FREE — 500K invocations/month)
 
@@ -172,8 +141,6 @@ These are not yet automated by `dndev setup supabase` but should be:
 
 | Gap | Priority | Approach |
 |-----|----------|----------|
-| Storage buckets from entity fields | High | Scan entities for file/image fields → generate bucket SQL |
-| Storage RLS policies | High | Mirror entity `access` config to storage policies |
 | Realtime publication | Medium | Detect subscription usage → generate `ALTER PUBLICATION` SQL |
 | Auth redirect URLs | Low | Set via Management API (needs access token, not service role) |
 | Email templates | Low | Ship branded defaults as HTML templates |
@@ -201,18 +168,16 @@ const supabase = createClient(
 configureProviders({
   crud: new SupabaseCrudAdapter(supabase),
   auth: new SupabaseAuth(supabase),
-  // privateBucket: only for file fields with fieldSpecific.private (bucket public = false)
-  storage: new SupabaseStorageAdapter(supabase, 'your-bucket', {
-    privateBucket: 'your-private-bucket',
-  }),
+  // buckets: named by the upload fields (fieldSpecific.bucket; default 'uploads', 'private' for private files)
+  storage: new SupabaseStorageAdapter(supabase),
 });
 ```
 
 Private files (`fieldSpecific.private: true` on `file` / `files` / `document` / `documents`
-fields) go to `privateBucket` and are read through signed URLs (`createSignedUrl`, 60 s,
-requested when the user opens the file). Signing needs a SELECT policy on that bucket for
-the reader; uploads (upsert) need INSERT + UPDATE (+ SELECT), deletes DELETE. Without
-`privateBucket`, private uploads throw.
+fields) go to the field's bucket (`fieldSpecific.bucket`, default `'private'`), created with
+`public = false` by `dn generate sql`, and are read through signed URLs (`createSignedUrl`,
+60 s, requested when the user opens the file). The generated policies give SELECT (signing)
+to the field's `visibility` role and writes to its `editable` role.
 
 ### Server
 
@@ -238,6 +203,7 @@ configureProviders({
 
 - **Client (`@donotdev/supabase`):** `SupabaseCrudAdapter`, `SupabaseStorageAdapter`, `SupabaseAuth`
 - **Server (`@donotdev/supabase/server`):** `SupabaseServerAuthAdapter`, `createServerClient`
+- **Build, framework tooling only (`@donotdev/supabase/enforcement`):** `supabaseEnforcement`, the Postgres enforcement of the entity rules (the entity SQL `dn generate sql` writes and `dn deploy` applies; `EnforcementProvider` contract of `@donotdev/types`). Never imported by an app; the CLI bundle inlines it. Database tests: `src/enforcement/__tests__/db/run.sh` (docker).
 
 ## What Works
 

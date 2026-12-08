@@ -26,14 +26,14 @@ import {
   createSchemas,
   defineEntity,
   deriveEntitySeo,
-  HIDDEN_STATUSES,
   languageUrl,
   languageUrls,
 } from '@donotdev/core';
 
 import { SupabasePublicReader } from '../server/publicReader';
 import { entityPageSeo, readEntityPageRecord } from '../../../../core/config/next/seo/entityPage.js';
-import { entityReadSchemas } from '../../../../core/config/utils/entityRecordSeo.js';
+import { entityReadRules, entityReadSchemas } from '../../../../core/config/utils/entityRecordSeo.js';
+import { READ_CORE } from '../../../../core/config/utils/__tests__/readCore';
 import { listStaticParams } from '../../../../core/config/utils/publicPages.js';
 import { buildSitemap } from '../../../../core/config/utils/sitemap.js';
 
@@ -172,6 +172,7 @@ const PRODUCTS = { path: '/produits/:slug', collection: 'products' };
 const ENTITIES = { flatEntity, productEntity };
 /** As the generated sitemap / llms.txt routes and entity pages build them. */
 const READ_SCHEMAS = entityReadSchemas(ENTITIES, [FLATS, PRODUCTS], createSchemas);
+const READ_RULES = entityReadRules(ENTITIES, [FLATS, PRODUCTS], READ_CORE);
 const FR = { languages: ['fr'], defaultLanguage: 'fr' };
 
 /** entityPageSeo of a record (Product JSON-LD), translations stubbed (key → key). */
@@ -203,7 +204,7 @@ describe('SupabasePublicReader with the read schema', () => {
     const fake = client();
     const crud = new SupabasePublicReader(fake.client);
 
-    const record = await readEntityPageRecord(FLATS, 'f1', crud, HIDDEN_STATUSES, READ_SCHEMAS);
+    const record = await readEntityPageRecord(FLATS, 'f1', crud, READ_RULES, READ_SCHEMAS);
 
     expect(fake.selects).toHaveLength(1);
     expect(fake.selects[0]!.split(',').sort()).toEqual(
@@ -225,7 +226,7 @@ describe('SupabasePublicReader with the read schema', () => {
   // dropped district_code from the title
   it('derives a snake_case entity page title and description (isousou shape)', async () => {
     const crud = new SupabasePublicReader(client().client);
-    const record = await readEntityPageRecord(FLATS, 'f1', crud, HIDDEN_STATUSES, READ_SCHEMAS);
+    const record = await readEntityPageRecord(FLATS, 'f1', crud, READ_RULES, READ_SCHEMAS);
 
     const { metadata, jsonLd } = pageSeo(record!, FLATS, 'f1');
 
@@ -238,7 +239,7 @@ describe('SupabasePublicReader with the read schema', () => {
   // REGRESSION: a guest-filtered read dropped the technical status and updatedAt
   it('keeps Product availability and the sitemap lastmod of technical fields (shopkb shape)', async () => {
     const crud = new SupabasePublicReader(client().client);
-    const record = await readEntityPageRecord(PRODUCTS, 'serum', crud, HIDDEN_STATUSES, READ_SCHEMAS);
+    const record = await readEntityPageRecord(PRODUCTS, 'serum', crud, READ_RULES, READ_SCHEMAS);
 
     // The guest fields plus the technical status and updatedAt (selected for every read);
     // an undeclared column (supplier_moq) is not selected
@@ -268,7 +269,7 @@ describe('SupabasePublicReader with the read schema', () => {
       crud,
       readSchemas: READ_SCHEMAS,
       languageUrls,
-      hiddenStatuses: HIDDEN_STATUSES,
+      readRules: READ_RULES,
     });
     expect(entries).toEqual([
       {
@@ -282,7 +283,7 @@ describe('SupabasePublicReader with the read schema', () => {
 
   it('fills the route param from the record field of that name (sitemap, prerender)', async () => {
     const crud = new SupabasePublicReader(client().client);
-    expect(await listStaticParams(FLATS, crud, HIDDEN_STATUSES, READ_SCHEMAS)).toEqual([
+    expect(await listStaticParams(FLATS, crud, READ_RULES, READ_SCHEMAS)).toEqual([
       { id: 'f1' },
     ]);
   });

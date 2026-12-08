@@ -22,7 +22,7 @@
  *
  * **No read-back of unreadable rows:** a signed-in `add()` / insert-only `bulk()` reads the
  * created row back only when the caller may read it (entity `access.read`, hidden statuses
- * and row audience below admin); otherwise it inserts like a guest (minted id, written
+ * and row access rule below admin); otherwise it inserts like a guest (minted id, written
  * values returned), since RETURNING a row the select policy hides fails the insert (`42501`).
  *
  * **Field mapping (single boundary):**
@@ -49,6 +49,10 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import * as v from 'valibot';
 
 import {
+  assertCanWrite,
+  describeEntity,
+  EDITABLE_GUARD_SQLSTATE,
+  writeAccessRefusal,
   BulkCollisionError,
   detectBulkCollisions,
   wrapCrudError,
@@ -75,8 +79,11 @@ import type {
   DocumentSubscriptionCallback,
   CollectionSubscriptionCallback,
   CrudOperationOptions,
+  QueryOperationOptions,
   dndevSchema,
+  EntityDescriptor,
   ErrorCode,
+  WriteAccessCheck,
 } from '@donotdev/core';
 import type { UserRole } from '@donotdev/core';
 
@@ -87,6 +94,7 @@ import {
   defaultFieldMapper,
   getEntityFieldNames,
 } from './fieldMapper';
+import { applyWhereClause } from './whereClause';
 
 const DEFAULT_ID_COLUMN = 'id';
 
@@ -105,6 +113,15 @@ const JWT_CLAIMS_SCHEMA = v.object({
 
 /** Ids (or rows) per bulk request: keeps `in.(…)` filters well under URL limits. */
 const BULK_CHUNK_SIZE = 100;
+/** The version column of every generated table (optimistic locking: `expectedUpdatedAt`). */
+const UPDATED_AT_COLUMN = 'updated_at';
+/** i18n key of the message of a version conflict (`code: 'conflict'`). */
+const CONFLICT_I18N_KEY = 'crud:form.conflict';
+/**
+ * Rows per request of a report read without limit (PostgREST's default `max_rows`): the
+ * view is read page after page until a page comes back short.
+ */
+const REPORT_PAGE_SIZE = 1000;
 /** Bulk requests in flight at once. */
 const BULK_CONCURRENCY = 6;
 
@@ -156,6 +173,43 @@ const MAPPED_DB_ERROR_CODES: Readonly<Record<string, ErrorCode>> = {
   PT429: ERROR_CODES.RATE_LIMIT_EXCEEDED,
   '23505': ERROR_CODES.ALREADY_EXISTS,
 };
+
+/**
+ * A write the generated editable guard refused (SQLSTATE {@link EDITABLE_GUARD_SQLSTATE},
+ * read from the error's `code`): the column and the rule, from the error's `details`
+ * (`{"column": …, "rule": …}`), else null.
+ */
+function editableGuardViolation(err: unknown): { column: string; rule: string } | null {
+  if (!err || typeof err !== 'object' || !('code' in err) || err.code !== EDITABLE_GUARD_SQLSTATE) return null;
+  const details = 'details' in err && typeof err.details === 'string' ? err.details : '';
+  try {
+    const parsed: unknown = JSON.parse(details);
+    if (parsed && typeof parsed === 'object' && 'column' in parsed && 'rule' in parsed) {
+      return { column: String(parsed.column), rule: String(parsed.rule) };
+    }
+  } catch {
+    // Not the guard's JSON: the code alone is mapped (below)
+  }
+  return { column: '', rule: '' };
+}
+
+/** Entity descriptor per registered entity (`describeEntity`, built once). */
+const DESCRIPTORS = new WeakMap<object, EntityDescriptor>();
+
+/**
+ * Descriptor of the entity registered for `collection` (`getEntityByCollection`), null when
+ * none is registered (the database alone decides).
+ */
+function descriptorOf(collection: string): EntityDescriptor | null {
+  const entity = getEntityByCollection(collection);
+  if (!entity) return null;
+  let descriptor = DESCRIPTORS.get(entity);
+  if (!descriptor) {
+    descriptor = describeEntity(entity);
+    DESCRIPTORS.set(entity, descriptor);
+  }
+  return descriptor;
+}
 
 /** Framework code of a write error per {@link MAPPED_DB_ERROR_CODES}, else null. */
 function mappedErrorCode(err: unknown): ErrorCode | null {
@@ -217,6 +271,8 @@ type SbFilterBuilder = {
   not(column: string, op: string, value: unknown): SbFilterBuilder;
   order(column: string, opts: { ascending: boolean }): SbFilterBuilder;
   limit(n: number): SbFilterBuilder;
+  /** Rows `from` to `to` (inclusive, 0-based): one page of a read. */
+  range(from: number, to: number): SbFilterBuilder;
   then<T>(
     onfulfilled?: (value: {
       data: unknown;
@@ -242,16 +298,6 @@ function sanitizePostgrestFilterValue(value: string): string {
   return value;
 }
 
-/**
- * PostgREST list literal for `not(col, 'in', …)`: `("a","b")`. `.not()` serializes its
- * value verbatim (`not.in.a,b` without parentheses is rejected by PostgREST), unlike
- * `.in()`, which formats the list itself. Values are double-quoted so commas and
- * parentheses inside a value stay literal.
- */
-function postgrestList(values: readonly unknown[]): string {
-  return `(${values.map((v) => JSON.stringify(String(v))).join(',')})`;
-}
-
 /** Ensure field is a string before mapper (framework must never pass schema/object as field). */
 function ensureStringField(field: unknown, context: string): string {
   if (typeof field === 'string') return field;
@@ -269,45 +315,7 @@ function applyWhere(
 ): SbFilterBuilder {
   const { field, operator, value } = clause;
   const col = toBackendField(ensureStringField(field, 'where'));
-  switch (operator) {
-    case CRUD_OPERATORS.EQ:
-      return q.eq(col, value);
-    case CRUD_OPERATORS.NEQ:
-      return q.neq(col, value);
-    case CRUD_OPERATORS.LT:
-      return q.lt(col, value);
-    case CRUD_OPERATORS.LTE:
-      return q.lte(col, value);
-    case CRUD_OPERATORS.GT:
-      return q.gt(col, value);
-    case CRUD_OPERATORS.GTE:
-      return q.gte(col, value);
-    case CRUD_OPERATORS.IN:
-      return q.in(col, Array.isArray(value) ? value : [value]);
-    case CRUD_OPERATORS.NOT_IN:
-      return q.not(
-        col,
-        'in',
-        postgrestList(Array.isArray(value) ? value : [value])
-      );
-    case CRUD_OPERATORS.ARRAY_CONTAINS:
-      return q.contains(col, value);
-    case CRUD_OPERATORS.ARRAY_CONTAINS_ANY:
-      if (!Array.isArray(value) || value.length === 0) {
-        throw new DoNotDevError(
-          'SupabaseCrudAdapter: ARRAY_CONTAINS_ANY requires a non-empty array',
-          ERROR_CODES.INVALID_ARGUMENT,
-          { context: { operator, field } }
-        );
-      }
-      return q.overlaps(col, value);
-    default:
-      throw new DoNotDevError(
-        `SupabaseCrudAdapter: unsupported operator "${String(operator)}"`,
-        ERROR_CODES.INVALID_ARGUMENT,
-        { context: { operator, field } }
-      );
-  }
+  return applyWhereClause(q, col, operator, value);
 }
 
 // =============================================================================
@@ -365,8 +373,9 @@ function decodeJwtPayload(
 
 /**
  * Base columns a signed-out visitor's read selects besides the guest fields: `updated_at`
- * (sitemap `lastmod`). `id` and `status` come with every select. Mirrors the `anon` column
- * privileges of the SQL generator (`ANON_BASE_COLUMNS`, packages/tooling sql-generator.ts).
+ * (sitemap `lastmod`). `id` and `status` come with every select. Within the `anon` column
+ * privileges of the SQL generator (`ANON_BASE_COLUMNS`, ../enforcement/sql-generator.ts),
+ * which also grant `created_at`: guests order by it, the reader never selects it.
  */
 const PUBLIC_READER_BASE_COLUMNS = ['updated_at'] as const;
 
@@ -381,11 +390,15 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
    * The database decides what leaves Postgres, so the framework visibility gate is
    * bypassed. What the generated SQL (`dndev setup supabase`) enforces, exactly:
    * - **Rows:** RLS on every table (access roles, hidden statuses for non-admins, the row
-   *   audience `access.rowAudience`: rows of the caller's role / tier only, below admin).
+   *   access rule `access.rowAuth`: below admin, only rows whose page-access rule the caller
+   *   passes; the read conditions `access.readWhen`, on the database clock, mirror fields kept
+   *   by triggers). Reads add no filter of their own: the policy is the filter, and it lets
+   *   owners read their rows.
    * - **Guest inserts:** `anon` inserts only into `access.create: 'guest'` entities, only the
    *   id and the writable columns; a create rate limit (`rateLimit.create`) is a trigger.
    * - **Columns for `anon`:** on a guest-readable entity, `anon` selects only `id`,
-   *   `status`, `updated_at` and the `guest` fields (column privileges).
+   *   `status`, `created_at` (the default order), `updated_at` and the `guest` fields
+   *   (column privileges).
    * - **Columns for `authenticated`: not restricted.** Users and admins share that role:
    *   a caller who can read a row through PostgREST can select every column of it,
    *   `admin` / `technical` / `hidden` fields included. The column choice this adapter
@@ -401,7 +414,7 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
    * CREATE POLICY "read_own" ON your_table FOR SELECT USING (auth.uid() = user_id);
    * -- Columns for anon (generated for guest-readable entities)
    * REVOKE SELECT ON your_table FROM anon;
-   * GRANT SELECT (id, status, updated_at, public_col) ON your_table TO anon;
+   * GRANT SELECT (id, status, created_at, updated_at, public_col) ON your_table TO anon;
    * ```
    */
   readonly dbLevelSecurity = true;
@@ -498,6 +511,18 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     schema?: dndevSchema<unknown>,
     id?: string
   ): DoNotDevError {
+    const guarded = this.guardViolation(error, collection, schema);
+    if (guarded) {
+      return new DoNotDevError('Request failed.', ERROR_CODES.PERMISSION_DENIED, {
+        source: 'api',
+        details: {
+          ...guarded,
+          context: `SupabaseCrudAdapter.${operation}(${collection}${id ? `, ${id}` : ''})`,
+          originalMessage: errorMessage(error),
+          originalError: error,
+        },
+      });
+    }
     const violation = this.checkViolation(error, collection, schema);
     if (!violation) {
       const code = mappedErrorCode(error);
@@ -521,6 +546,62 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
         context: `SupabaseCrudAdapter.${operation}(${collection}${id ? `, ${id}` : ''})`,
       },
     });
+  }
+
+  /**
+   * A write the generated editable guard refused ({@link EDITABLE_GUARD_SQLSTATE}): the
+   * entity field of the column and the rule (`null` for any other error).
+   */
+  private guardViolation(
+    error: unknown,
+    collection: string,
+    schema?: dndevSchema<unknown>
+  ): { field?: string; rule?: string } | null {
+    const guarded = editableGuardViolation(error);
+    if (!guarded) return null;
+    if (!guarded.column) return {};
+    const mapper = this.createEntityMapper(schema);
+    const field = Object.keys(mapper.fromBackendRow({ [guarded.column]: null }))[0]!;
+    return { field, rule: guarded.rule };
+  }
+
+  /**
+   * The shared write check (`assertCanWrite`, the rule of the generated policies and the
+   * editable guard) before a client write: the caller's role reaches the operation, and
+   * every field written is one the role may write (`editable`). Refused: throws
+   * `permission-denied` naming the field and the rule, nothing sent. An update compares with
+   * the stored row the caller passes (`CrudOperationOptions.stored`: the CRUD service's):
+   * unchanged values pass, owner fields it carries are checked (hand-off included); without
+   * it a sent locked field counts as a change and the row owner is left to the database
+   * (row-level security). No entity registered for `collection`: the database alone decides.
+   */
+  private async checkWrite(
+    collection: string,
+    check: Omit<WriteAccessCheck, 'role' | 'uid'>,
+    uid: string | undefined
+  ): Promise<void> {
+    const descriptor = descriptorOf(collection);
+    if (!descriptor) return;
+    assertCanWrite(descriptor, { ...check, role: await this.getUserRole(), uid: uid ?? null });
+  }
+
+  /** {@link checkWrite} of one bulk row: the refusal as a bulk failure, else null. */
+  private async bulkRefusal(
+    collection: string,
+    failure: Omit<BulkFailure, 'error' | 'field' | 'i18nKey' | 'code'>,
+    check: Omit<WriteAccessCheck, 'role' | 'uid'>,
+    uid: string | undefined
+  ): Promise<BulkFailure | null> {
+    const descriptor = descriptorOf(collection);
+    if (!descriptor) return null;
+    const refusal = writeAccessRefusal(descriptor, { ...check, role: await this.getUserRole(), uid: uid ?? null });
+    if (!refusal) return null;
+    return {
+      ...failure,
+      error: refusal.message,
+      code: ERROR_CODES.PERMISSION_DENIED,
+      ...(refusal.field !== undefined && { field: refusal.field }),
+    };
   }
 
   /**
@@ -554,6 +635,15 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     collection: string,
     schema?: dndevSchema<unknown>
   ): BulkFailure {
+    const guarded = this.guardViolation(error, collection, schema);
+    if (guarded) {
+      return {
+        ...failure,
+        error: errorMessage(error),
+        code: ERROR_CODES.PERMISSION_DENIED,
+        ...(guarded.field !== undefined && { field: guarded.field }),
+      };
+    }
     const violation = this.checkViolation(error, collection, schema);
     if (violation) {
       return { ...failure, error: errorMessage(error), field: violation.field, i18nKey: violation.i18nKey };
@@ -612,21 +702,32 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
    * sees no field still selects `id,status`: never `*`, which a role with column
    * privileges (`anon` on a guest-readable generated table) may not select.
    * `*` only without a schema (no visibility to project from): the database then decides.
+   * A report read (`report`: a view) selects exactly the visible fields, nothing added: a
+   * view has no `id` / `status` of its own.
    */
   private buildSelectColumns(
     collection: string,
     schema: dndevSchema<unknown> | undefined,
-    role: UserRole
+    role: UserRole,
+    report = false
   ): string {
     if (!schema) return '*';
     const appFields = getVisibleFields(schema, role);
     // Map app-level field names to backend column names
     const cols = new Set(appFields.map((f) => this.mapper.toBackendField(f)));
-    // Always include id + status (required for framework logic)
-    cols.add(this.idColumn);
-    cols.add('status');
+    if (!report) {
+      // Always include id + status (required for framework logic)
+      cols.add(this.idColumn);
+      cols.add('status');
+    }
     const missing = this.missingTranslationColumns.get(collection);
     if (missing) for (const col of missing) cols.delete(col);
+    if (cols.size === 0) {
+      // Only a report can get here: an empty select would read every column.
+      throw new Error(
+        `[dndev] Report "${collection}": no field of its schema is visible to role "${role}".`
+      );
+    }
     return Array.from(cols).join(',');
   }
 
@@ -738,6 +839,7 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     // No session: a guest create. The database decides (dbLevelSecurity): the generated
     // insert policy and anon's insert privileges allow it only when access.create is guest.
     const userId = await this.sessionUserId('add', collection);
+    await this.checkWrite(collection, { op: 'create', values: payload }, userId);
     if (!userId) return this.addWithoutReadBack(collection, payload, schema, options);
     const payloadWithMeta = {
       ...payload,
@@ -777,21 +879,23 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
   /**
    * True when the caller may read the rows they create, so the insert can return them
    * (RETURNING must pass the select policy, else Postgres refuses the whole insert with
-   * `42501`). Read from the entity registered for `collection` (`getEntityByCollection`):
-   * false when the caller's role is below `access.read`, or, below admin, when a row is
-   * written in a hidden status (draft / deleted) or the entity has a row audience (the
-   * generated select policy may filter it). No registered entity: true (unchanged behaviour).
+   * `42501`). Read from the descriptor of the entity registered for `collection`
+   * (`describeEntity(entity).access`): false when the caller's role is below the read role,
+   * or, below admin, when a row is written in a hidden status (draft / deleted) or the entity
+   * has a row access rule or read conditions (`readWhen`: the generated select policy may
+   * filter it, e.g. a product of a hidden brand). No registered entity: true (unchanged
+   * behaviour).
    */
   private async readsBackCreated(
     collection: string,
     rows: ReadonlyArray<Record<string, unknown>>
   ): Promise<boolean> {
-    const entity = getEntityByCollection(collection);
-    if (!entity) return true;
+    const descriptor = descriptorOf(collection);
+    if (!descriptor) return true;
     const role = await this.getUserRole();
-    if (!hasRoleAccess(role, entity.access.read)) return false;
+    if (!hasRoleAccess(role, descriptor.access.roles.read)) return false;
     if (hasRoleAccess(role, USER_ROLES.ADMIN)) return true;
-    if (entity.access.rowAudience) return false;
+    if (descriptor.access.rowAuth || descriptor.access.readWhen.length > 0) return false;
     const hidden: readonly string[] = HIDDEN_STATUSES;
     return rows.every((row) => !hidden.includes(String(row.status ?? DEFAULT_STATUS_VALUE)));
   }
@@ -860,6 +964,9 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
       [this.idColumn]: id,
       updatedById: userId,
     });
+    // An upsert writes the whole row: checked with the create rules (the insert the database
+    // runs first); a change of a create-only field of a stored row is refused by the guard.
+    await this.checkWrite(collection, { op: 'create', values: payload }, userId);
     const { data: upserted, error } = await this.client
       .from(collection)
       .upsert(this.mapper.toBackendKeys(payload), {
@@ -923,6 +1030,7 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
       ...entityRecord(data),
       updatedById: userId,
     });
+    await this.checkWrite(collection, { op: 'update', values: payload, stored: options?.stored }, userId);
     const { data: updated, error } = await this.client
       .from(collection)
       .update(this.mapper.toBackendKeys(payload))
@@ -980,6 +1088,7 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
       );
     }
 
+    await this.checkWrite(collection, { op: 'delete' }, userId);
     const { data: deleted, error } = await this.client
       .from(collection)
       .delete()
@@ -1019,6 +1128,11 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
    * - deletes: one `.delete().in(id, ids)` per chunk.
    * Rows RLS skips or that do not exist are not returned by the write and are
    * reported failed ("affected 0 rows"), like `update()` / `delete()`.
+   * An update with `expectedUpdatedAt` (optimistic locking) also filters on
+   * `updated_at = expectedUpdatedAt` (the exact string read, microseconds kept); a row it
+   * does not write whose `updated_at` the requester can read and that differs fails with
+   * `code: 'conflict'` (`i18nKey: 'crud:form.conflict'`), nothing written; a row not
+   * readable keeps the refusal above.
    * Requests run with bounded concurrency.
    *
    * Field mapping (camelCase → snake_case), timestamp stripping and
@@ -1082,14 +1196,26 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     // are minted here (RETURNING needs the select policy, see readsBackCreated)
     const readBack =
       userId !== undefined && inserts.length > 0 && (await this.readsBackCreated(collection, inserts));
+    // Updates and inserts return the stored rows in the same request (RETURNING), shaped as get() returns them
+    const writeColumns = await this.writeSelect(collection, options?.readSchema);
 
     // 4. Inserts — validate per row, then one array insert per chunk.
     const insertRows: Array<{ index: number; row: Record<string, unknown> }> = [];
-    inserts.forEach((row, index) => {
+    for (const [index, row] of inserts.entries()) {
       try {
         const validated = schema
           ? validateWithSchema(schema, row, 'SupabaseCrudAdapter.bulk')
           : row;
+        const refused = await this.bulkRefusal(
+          collection,
+          { op: 'insert', index },
+          { op: 'create', values: entityRecord(validated) },
+          userId
+        );
+        if (refused) {
+          failed.push(refused);
+          continue;
+        }
         insertRows.push({
           index,
           row: {
@@ -1103,8 +1229,9 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
       } catch (err) {
         failed.push({ op: 'insert', index, error: errorMessage(err) });
       }
-    });
+    }
     const insertedByIndex = new Map<number, string>();
+    const insertedRowByIndex = new Map<number, Record<string, unknown>>();
     for (const chunk of chunked(insertRows, BULK_CHUNK_SIZE)) {
       if (!readBack) {
         // No RETURNING (guest, or rows the caller may not read): the minted ids
@@ -1130,67 +1257,91 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
         const { data, error } = await this.client
           .from(collection)
           .insert(chunk.map((c) => c.row))
-          .select(this.idColumn)
+          .select(writeColumns)
           .then(
             (res) => res,
             (thrown: unknown) => ({ data: null, error: thrown })
           );
-        const ids = this.returnedIds(data);
         if (error) {
           chunk.forEach((c) =>
             failed.push(this.bulkFailure({ op: 'insert', index: c.index }, error, collection, schema))
           );
           return;
         }
-        if (ids.length !== chunk.length) {
+        const rows = await this.storedRows(data, options?.readSchema);
+        if (rows.length !== chunk.length) {
           chunk.forEach((c) =>
             failed.push({ op: 'insert', index: c.index, error: 'Insert returned no data: access denied' })
           );
           return;
         }
         // PostgREST returns inserted rows in input order
-        chunk.forEach((c, i) => insertedByIndex.set(c.index, ids[i]!));
+        chunk.forEach((c, i) => {
+          insertedByIndex.set(c.index, String(rows[i]!.id));
+          insertedRowByIndex.set(c.index, rows[i]!);
+        });
       });
     }
 
-    // 5. Updates — group ids by identical (mapped) patch.
+    // 5. Updates — group ids by identical (mapped) patch and expected version.
     const groups = new Map<
       string,
-      { patch: Record<string, unknown>; ids: string[] }
+      { patch: Record<string, unknown>; ids: string[]; expected: string | undefined }
     >();
-    for (const { id, patch } of updates) {
+    for (const { id, patch, expectedUpdatedAt } of updates) {
+      const refused = await this.bulkRefusal(collection, { op: 'update', id }, { op: 'update', values: patch }, userId);
+      if (refused) {
+        failed.push(refused);
+        continue;
+      }
       const mapped = this.mapper.toBackendKeys(
         stripTimestampFields({
           ...patch,
           updatedById: userId,
         })
       );
-      const key = JSON.stringify(mapped);
+      const key = JSON.stringify([mapped, expectedUpdatedAt ?? null]);
       const group = groups.get(key);
       if (group) group.ids.push(id);
-      else groups.set(key, { patch: mapped, ids: [id] });
+      else groups.set(key, { patch: mapped, ids: [id], expected: expectedUpdatedAt });
     }
     const updated = new Set<string>();
-    for (const { patch, ids } of groups.values()) {
+    const updatedRowById = new Map<string, Record<string, unknown>>();
+    for (const { patch, ids, expected } of groups.values()) {
       for (const chunk of chunked(ids, BULK_CHUNK_SIZE)) {
         tasks.push(async () => {
-          const { data, error } = await this.client
-            .from(collection)
-            .update(patch)
-            .in(this.idColumn, chunk)
-            .select(this.idColumn)
+          const target = this.client.from(collection).update(patch).in(this.idColumn, chunk);
+          // Optimistic locking: written only where the stored version is the one read
+          // (the exact string, microseconds included: a timestamptz comparison).
+          const { data, error } = await (
+            expected === undefined ? target : target.eq(UPDATED_AT_COLUMN, expected)
+          )
+            .select(writeColumns)
             .then(
               (res) => res,
               (thrown: unknown) => ({ data: null, error: thrown })
             );
-          this.collectWritten('update', chunk, data, error, updated, failed, collection, schema);
+          const conflicts =
+            expected === undefined || error
+              ? undefined
+              : await this.versionConflicts(collection, chunk, data, expected);
+          this.collectWritten('update', chunk, data, error, updated, failed, collection, schema, conflicts);
+          for (const row of await this.storedRows(data, options?.readSchema)) {
+            updatedRowById.set(String(row.id), row);
+          }
         });
       }
     }
 
     // 6. Deletes.
     const deleted = new Set<string>();
-    for (const chunk of chunked(deletes, BULK_CHUNK_SIZE)) {
+    const allowedDeletes: string[] = [];
+    for (const id of deletes) {
+      const refused = await this.bulkRefusal(collection, { op: 'delete', id }, { op: 'delete' }, userId);
+      if (refused) failed.push(refused);
+      else allowedDeletes.push(id);
+    }
+    for (const chunk of chunked(allowedDeletes, BULK_CHUNK_SIZE)) {
       tasks.push(async () => {
         const { data, error } = await this.client
           .from(collection)
@@ -1207,13 +1358,23 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
 
     await runConcurrently(tasks, BULK_CONCURRENCY);
 
+    const updatedIds = updates.map((u) => u.id).filter((id) => updated.has(id));
     return {
       insertedIds: inserts
         .map((_, index) => insertedByIndex.get(index))
         .filter((id): id is string => id !== undefined),
-      updatedIds: updates.map((u) => u.id).filter((id) => updated.has(id)),
+      updatedIds,
       deletedIds: deletes.filter((id) => deleted.has(id)),
       failed,
+      // Stored rows, aligned with the id arrays; inserted rows only when they could be read back
+      ...(readBack && {
+        insertedRows: inserts
+          .map((_, index) => insertedRowByIndex.get(index))
+          .filter((row): row is Record<string, unknown> => row !== undefined),
+      }),
+      ...(updates.length > 0 && {
+        updatedRows: updatedIds.map((id) => updatedRowById.get(id)!),
+      }),
     };
   }
 
@@ -1230,7 +1391,8 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     written: Set<string>,
     failed: BulkFailure[],
     collection: string,
-    schema?: dndevSchema<unknown>
+    schema?: dndevSchema<unknown>,
+    conflicts?: ReadonlySet<string>
   ): void {
     if (error) {
       ids.forEach((id) => failed.push(this.bulkFailure({ op, id }, error, collection, schema)));
@@ -1240,6 +1402,14 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     const label = op === 'update' ? 'Update' : 'Delete';
     for (const id of ids) {
       if (returned.has(id)) written.add(id);
+      else if (conflicts?.has(id))
+        failed.push({
+          op,
+          id,
+          error: 'Update refused: the row was changed since it was read',
+          code: ERROR_CODES.CONFLICT,
+          i18nKey: CONFLICT_I18N_KEY,
+        });
       else
         failed.push({
           op,
@@ -1247,6 +1417,50 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
           error: `${label} affected 0 rows: entity not found or access denied`,
         });
     }
+  }
+
+  /**
+   * Version conflicts of an update sent with an expected version (`expectedUpdatedAt`):
+   * among the ids it did not write, those whose stored `updated_at` the requester can read
+   * and that differs from `expected`. A row not readable (RLS, column privileges) or a
+   * failed read is not a conflict: its refusal stays the access / not-found one.
+   */
+  private async versionConflicts(
+    collection: string,
+    ids: string[],
+    data: unknown,
+    expected: string
+  ): Promise<Set<string>> {
+    const returned = new Set(this.returnedIds(data));
+    const missing = ids.filter((id) => !returned.has(id));
+    if (missing.length === 0) return new Set();
+    // Read as the write was made (same client).
+    const { data: rows, error } = await this.client
+      .from(collection)
+      .select(`${this.idColumn},${UPDATED_AT_COLUMN}`)
+      .in(this.idColumn, missing)
+      .then(
+        (res) => res,
+        (thrown: unknown) => ({ data: null, error: thrown })
+      );
+    if (error) return new Set();
+    const conflicts = new Set<string>();
+    for (const row of v.parse(RETURNED_ROWS_SCHEMA, rows) ?? []) {
+      const stored = row[UPDATED_AT_COLUMN];
+      if (typeof stored === 'string' && stored !== expected) {
+        conflicts.add(String(v.parse(ROW_ID_SCHEMA, row[this.idColumn])));
+      }
+    }
+    return conflicts;
+  }
+
+  /** Rows a write returned, as `get` returns them (see {@link storedRow}), in returned order. */
+  private async storedRows(
+    data: unknown,
+    readSchema: dndevSchema<unknown> | undefined
+  ): Promise<Record<string, unknown>[]> {
+    const rows = v.parse(RETURNED_ROWS_SCHEMA, data) ?? [];
+    return Promise.all(rows.map((row) => this.storedRow(row, readSchema)));
   }
 
   /** Ids of the rows a write returned (`.select(idColumn)`), in returned order. */
@@ -1296,7 +1510,7 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
     options: QueryOptions,
     schema?: dndevSchema<unknown>,
     _schemaType?: 'list' | 'listCard',
-    operationOptions?: CrudOperationOptions
+    operationOptions?: QueryOperationOptions
   ): Promise<PaginatedQueryResult<T>> {
     if (operationOptions?.signal?.aborted) {
       throw new Error('Operation cancelled');
@@ -1313,70 +1527,182 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
    * unfiltered, keyed by the schema's entity field names; without a schema every column
    * (`select=*`), camelCased.
    *
+   * A report read (`operationOptions.report`: a view, `useReport`) is the view's rows as
+   * they are: exactly the visible fields (no `id` / `status` added, no base columns for
+   * the public reader), no default order (the database's unless `orderBy` is given), no
+   * `id` per row, a cursor only with an `orderBy` (`lastVisible` from its first field),
+   * no count (no `total`: neither `count: 'exact'` nor the cursor's count query).
+   * Without `limit` a report is the whole view: read in pages of 1000 rows
+   * (`.range()`, PostgREST `max_rows` cuts one request silently) until a page comes back
+   * short; with a `limit`, one request cut as asked (as a record read). The pages are
+   * stable: the caller's `orderBy` gets every other selected column appended as
+   * ascending tie-breakers, in select order. Without `orderBy` the first request is
+   * unordered; under 1000 rows that is the whole view (one request, no sort), else the
+   * read restarts from row 0 ordered by every selected column.
+   *
    * @param queryRole - Requester role deciding columns and visibility; `null`: none
    * @param collection - Table
    * @param options - Filters, order, cursor and page size
    * @param schema - Entity schema: field names of the rows (and visibility, with a role)
-   * @param operationOptions - Abort signal
-   * @returns Page of rows with their `id`
+   * @param operationOptions - Abort signal; `report`: a view read as a report
+   * @returns Page of rows with their `id` (a report: the rows as the view gives them)
    * @since 0.3.2
+   * @version 0.3.14 report reads
    */
   protected async queryAs<T>(
     queryRole: UserRole | null,
     collection: string,
     options: QueryOptions,
     schema: dndevSchema<unknown> | undefined,
-    operationOptions?: CrudOperationOptions
+    operationOptions?: QueryOperationOptions
   ): Promise<PaginatedQueryResult<T>> {
     if (operationOptions?.signal?.aborted) {
       throw new Error('Operation cancelled');
     }
+    const report = operationOptions?.report === true;
     // No role (SupabasePublicReader): a signed-out visitor's columns, never `*` (`anon` has
     // column privileges on generated guest-readable tables).
     const selectCols = !schema
       ? '*'
-      : queryRole
-        ? this.buildSelectColumns(collection, schema, queryRole)
-        : [this.buildSelectColumns(collection, schema, 'guest'), ...PUBLIC_READER_BASE_COLUMNS].join(',');
-
-    let q = toFilterBuilder(
-      this.asRequester(
-        this.client.from(collection).select(selectCols, { count: 'exact' })
-      )
-    );
+      : report
+        ? this.buildSelectColumns(collection, schema, queryRole ?? 'guest', true)
+        : queryRole
+          ? this.buildSelectColumns(collection, schema, queryRole)
+          : [this.buildSelectColumns(collection, schema, 'guest'), ...PUBLIC_READER_BASE_COLUMNS].join(',');
 
     const toBackendField = (appField: string) =>
       this.mapper.toBackendField(appField);
-    if (options.where) {
-      for (const clause of options.where) {
-        q = applyWhere(q, clause, toBackendField);
-      }
-    }
-
     const firstOrder = options.orderBy?.[0];
-    const orderFieldApp = ensureStringField(
-      firstOrder?.field ?? this.idColumn,
-      'orderBy'
-    );
-    const orderFieldBackend = toBackendField(orderFieldApp);
-    const orderDirection = firstOrder?.direction ?? 'asc';
-    if (options.orderBy && options.orderBy.length > 0) {
-      for (const ob of options.orderBy) {
-        const col = toBackendField(ensureStringField(ob.field, 'orderBy'));
-        q = q.order(col, { ascending: (ob.direction ?? 'asc') === 'asc' });
-      }
-    } else {
-      q = q.order(this.idColumn, { ascending: true });
-    }
-
     const limit = options.limit ?? 1000;
     const cursor = options.startAfter ?? null;
+    if (report && cursor && !firstOrder) {
+      // A view has no key to page on: the cursor is the first orderBy field's value.
+      throw new Error(`[dndev] Report "${collection}": a cursor (startAfter) needs an orderBy.`);
+    }
+    // A report without orderBy keeps the database's order: no field to page on.
+    const orderFieldApp =
+      report && !firstOrder
+        ? undefined
+        : ensureStringField(firstOrder?.field ?? this.idColumn, 'orderBy');
+    const orderFieldBackend =
+      orderFieldApp === undefined ? undefined : toBackendField(orderFieldApp);
+    const orderDirection = firstOrder?.direction ?? 'asc';
+
+    // The read: select, filters, order and cursor (a report: no count). Built anew for
+    // each request (a report without limit reads page after page). `tieBreak`: every
+    // selected column not already in the order is appended, ascending, in select order,
+    // so the pages of a report are stable (identical rows are interchangeable).
+    const buildRead = (tieBreak = false): SbFilterBuilder => {
+      // A report has no total (useReport shows rows only): no count is asked.
+      let q = toFilterBuilder(
+        this.asRequester(
+          report
+            ? this.client.from(collection).select(selectCols)
+            : this.client.from(collection).select(selectCols, { count: 'exact' })
+        )
+      );
+      if (options.where) {
+        for (const clause of options.where) {
+          q = applyWhere(q, clause, toBackendField);
+        }
+      }
+      const ordered = new Set<string>();
+      if (options.orderBy && options.orderBy.length > 0) {
+        for (const ob of options.orderBy) {
+          const col = toBackendField(ensureStringField(ob.field, 'orderBy'));
+          ordered.add(col);
+          q = q.order(col, { ascending: (ob.direction ?? 'asc') === 'asc' });
+        }
+      } else if (!report) {
+        q = q.order(this.idColumn, { ascending: true });
+      }
+      if (tieBreak) {
+        if (selectCols === '*') {
+          throw new Error(
+            `[dndev] Report "${collection}": more than ${REPORT_PAGE_SIZE} rows without a schema: pass a schema (its columns order the pages) or a limit.`
+          );
+        }
+        for (const col of selectCols.split(',')) {
+          if (!ordered.has(col)) q = q.order(col, { ascending: true });
+        }
+      }
+      if (cursor) {
+        // A cursor always has an order field (a report without orderBy was refused above).
+        const cursorField = orderFieldBackend!;
+        q = orderDirection === 'asc' ? q.gt(cursorField, cursor) : q.lt(cursorField, cursor);
+      }
+      return q;
+    };
+    // A failed read: retried without a missing translation column, else thrown wrapped.
+    const failure = (error: unknown): Promise<PaginatedQueryResult<T>> => {
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        this.noteMissingTranslationColumn(collection, error)
+      )
+        return this.queryAs<T>(queryRole, collection, options, schema, operationOptions);
+      const message =
+        typeof error === 'object' && error !== null && 'message' in error ? error.message : '';
+      throw wrapCrudError(
+        error instanceof Error
+          ? error
+          : new Error((typeof message === 'string' && message) || String(error)),
+        'SupabaseCrudAdapter',
+        'query',
+        collection
+      );
+    };
+    const entityMapper = this.createEntityMapper(schema);
+    const role = queryRole;
+    // The view's rows as they are: entity field names, visibility filter, no id.
+    const reportItems = (rows: Record<string, unknown>[]): T[] =>
+      rows.map((row) => {
+        const normalized = entityMapper.fromBackendRow(row);
+        return asEntity<T>(
+          schema && role ? filterVisibleFields(normalized, schema, role) : normalized
+        );
+      });
+    const reportCursor = (lastRow: Record<string, unknown> | undefined): string | null =>
+      lastRow != null && orderFieldBackend !== undefined
+        ? String(lastRow[orderFieldBackend] ?? '')
+        : null;
+
+    if (report && options.limit === undefined) {
+      // A report without limit is the whole view: pages of REPORT_PAGE_SIZE rows (PostgREST
+      // `max_rows` would cut one request silently) until a page comes back short. Pages
+      // need a stable order: the caller's orderBy plus every selected column as
+      // tie-breakers. Without orderBy the first request goes unordered (a short view: one
+      // request, no sort); a full one restarts from row 0 ordered by every selected column.
+      const readPage = async (from: number, tieBreak: boolean) => {
+        const { data, error } = await buildRead(tieBreak).range(from, from + REPORT_PAGE_SIZE - 1);
+        return error ? { error } : { rows: v.parse(QUERY_ROWS_SCHEMA, data) ?? [] };
+      };
+      const hasOrder = firstOrder !== undefined;
+      const first = await readPage(0, hasOrder);
+      if ('error' in first) return failure(first.error);
+      let all: Record<string, unknown>[] = first.rows;
+      if (all.length === REPORT_PAGE_SIZE) {
+        // Unordered, page 1 was any 1000 rows: start again, ordered.
+        if (!hasOrder) all = [];
+        for (let from = all.length; ; from += REPORT_PAGE_SIZE) {
+          const page = await readPage(from, true);
+          if ('error' in page) return failure(page.error);
+          all.push(...page.rows);
+          if (page.rows.length < REPORT_PAGE_SIZE) break;
+        }
+      }
+      return {
+        items: reportItems(all),
+        hasMore: false,
+        lastVisible: reportCursor(all[all.length - 1]),
+      };
+    }
 
     // When using cursor pagination, the count from the main query only reflects rows
     // after/before the cursor. Run a separate count query (without cursor filter) for
     // the true total count.
     let totalCount: number | undefined;
-    if (cursor) {
+    if (cursor && !report) {
       // Separate count query: same where/order filters but NO cursor filter
       let countQ = toFilterBuilder(
         this.asRequester(
@@ -1393,55 +1719,29 @@ export class SupabaseCrudAdapter implements ICrudAdapter {
       }
       const { count: totalFromCount } = await countQ;
       totalCount = totalFromCount ?? undefined;
-
-      if (orderDirection === 'asc') {
-        q = q.gt(orderFieldBackend, cursor);
-      } else {
-        q = q.lt(orderFieldBackend, cursor);
-      }
     }
 
-    q = q.limit(limit + 1);
+    const { data, error, count } = await buildRead().limit(limit + 1);
 
-    const { data, error, count } = await q;
-
-    if (error) {
-      if (this.noteMissingTranslationColumn(collection, error))
-        return this.queryAs<T>(
-          queryRole,
-          collection,
-          options,
-          schema,
-          operationOptions
-        );
-      const message =
-        typeof error === 'object' && 'message' in error ? error.message : '';
-      throw wrapCrudError(
-        error instanceof Error
-          ? error
-          : new Error((typeof message === 'string' && message) || String(error)),
-        'SupabaseCrudAdapter',
-        'query',
-        collection
-      );
-    }
+    if (error) return failure(error);
 
     const rows = v.parse(QUERY_ROWS_SCHEMA, data) ?? [];
     const hasMore = rows.length > limit;
     const items = hasMore ? rows.slice(0, limit) : rows;
     const lastRow = items[items.length - 1];
+    if (report) {
+      return { items: reportItems(items), hasMore, lastVisible: reportCursor(lastRow) };
+    }
     const lastVisible =
       lastRow != null
         ? String(
-            lastRow[orderFieldBackend] ??
+            lastRow[orderFieldBackend!] ??
               lastRow[this.idColumn] ??
               lastRow.id ??
               ''
           )
         : null;
 
-    const role = queryRole;
-    const entityMapper = this.createEntityMapper(schema);
     const resultItems: T[] = [];
     for (const row of items) {
       // Derive docId from the raw row before normalization to avoid id loss

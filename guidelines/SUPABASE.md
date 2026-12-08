@@ -19,25 +19,17 @@ Where to get them:
 - URL + public key + service_role key: [Supabase Dashboard](https://supabase.com/dashboard) > your project > **Settings > API**
 - Access token: [supabase.com/dashboard/account/tokens](https://supabase.com/dashboard/account/tokens) (account-level, not project-level)
 
-Then run setup to validate and automate:
+Then deploy:
 
 ```bash
-dndev setup
+dndev deploy
 ```
-
-Setup validates your credentials, generates SQL migrations from entities, and pushes them via the Supabase Management API (HTTPS - no CLI needed).
 
 ---
 
 ## Step 2: Generate Tables from Entities
 
-The framework generates PostgreSQL migrations from your entity definitions. This runs automatically as part of `dndev setup`, or you can run it separately:
-
-```bash
-dndev setup
-```
-
-During setup, the wizard detects your entities and generates SQL migrations.
+`dndev uat` and `dndev deploy` build the PostgreSQL schema from your entity definitions and apply it.
 
 **What it does:**
 - Discovers entities (e.g. in `entities/` or your configured entity directory)
@@ -45,19 +37,14 @@ During setup, the wizard detects your entities and generates SQL migrations.
 - Adds technical columns: `id` (uuid, default `gen_random_uuid()`), `user_id`, `created_at`, `updated_at` (with `DEFAULT now()`), `created_by_id`, `updated_by_id`, `status`
 - Enables **Row Level Security (RLS)** and creates policies so rows are scoped by `auth.uid() = user_id`
 - Adds a trigger so `updated_at` is set automatically on every `UPDATE`
+- Writes the storage rules of upload fields (see "Storage Rules (generated)")
 - Adds an audit trigger (`set_audit_fields`, `SECURITY INVOKER`): `updated_by_id = auth.uid()` on every write. A direct PostgREST write (role `anon` / `authenticated`) cannot set creation metadata: INSERT stamps `created_by_id = auth.uid()` and `created_at = now()`, UPDATE keeps the original values. Trusted roles (`service_role`, `SECURITY DEFINER` RPCs, migrations) keep what they write (imports, explicit attribution, erasure)
-
-Output is written to `supabase/migrations/` as a timestamped `.sql` file.
 
 ---
 
 ## Step 3: Apply Migrations
 
-`dndev setup` pushes migrations automatically via the Supabase Management API. No CLI needed.
-
-If you prefer to apply manually:
-
-**Dashboard SQL Editor** - Copy the generated `.sql` file contents from `supabase/migrations/` into the SQL Editor in the Supabase Dashboard and run it.
+`dndev deploy` applies your migrations.
 
 ---
 
@@ -69,10 +56,9 @@ Go to the Supabase Dashboard and configure:
 - Authentication > Providers > Verify Email is enabled
 - Add OAuth providers if needed (Google, GitHub, etc.)
 
-**Storage** (optional - only if your app uploads files):
-- Storage > Create bucket (e.g. `uploads`)
-- Configure public or RLS policies as needed
-- Private files (file / document fields with `options.fieldSpecific.private: true`): a second bucket with **Public** off (e.g. `private`), storage.objects policies for who may read (SELECT, also required to sign URLs), upload (INSERT + UPDATE, uploads upsert) and delete, and `new SupabaseStorageAdapter(supabase, 'uploads', { privateBucket: 'private' })`. Private files are read through short-lived signed URLs only.
+**Storage** (only if your app uploads files):
+- Public uploads: nothing to set up. The entity SQL creates each bucket an upload field names and its policies ("Storage Rules (generated)"); the provider is `new SupabaseStorageAdapter(supabase)`.
+- Private files (file / document fields with `options.fieldSpecific.private: true`): the field names its bucket (`fieldSpecific.bucket`, default `private`); `dndev deploy` creates it with **Public** off, SELECT for the field's `visibility` role (signing a URL needs it) and INSERT / UPDATE / DELETE for its `editable` role. Private files are read through short-lived signed URLs only. `new SupabaseStorageAdapter(supabase)` takes no bucket.
 
 ---
 
@@ -201,7 +187,17 @@ export default createSupabaseHandler(
 );
 ```
 
-**Context:** `ctx.uid`, `ctx.userRole`, `ctx.supabaseAdmin`. Rate limiting, metrics, auth, schema validation included.
+**Context:** `ctx.uid`, `ctx.userRole`, `ctx.supabaseAdmin` (service role), `ctx.supabaseCaller()` (the caller's own access, row-level security: their token, a guest the anon key `SUPABASE_ANON_KEY`). Rate limiting, metrics, auth, schema validation included.
+
+Every caller needs a user session by default (`requiredRole` `'guest'` alone admits any signed-in role, anonymous sign-ins included). To let callers without a session in, pass `'guest'` and the guest option with their limit (6th argument, `SupabaseHandlerOptions`):
+
+```typescript
+export default createSupabaseHandler('ask', schema, handler, 'guest', undefined, {
+  guests: { rateLimit: { maxAttempts: 10, windowMs: 60_000, blockDurationMs: 60_000 } },
+});
+```
+
+A guest is a caller with no bearer, or whose bearer is not a user access token (the project's anon or publishable key, which supabase-js sends when nobody is signed in; `isUserAccessToken`, `@donotdev/core/server`): `ctx.uid` is `GUEST_UID` (`'guest'`), `ctx.userRole` `'guest'`, limited per client IP (`getClientIp`: the rightmost `x-forwarded-for` entry, then `cf-connecting-ip`; key `rateLimitKey(operation, caller)`). A user token is still verified: invalid or expired answers 401, never a guest. On publishable keys a guest's call carries no `Authorization` header, which the gateway's JWT check refuses: set `verify_jwt = false` for that function in `supabase/config.toml`.
 
 ### Custom Functions (lightweight)
 
@@ -256,12 +252,6 @@ Deno.serve(createListAuthUsers());
 ### Deploy Edge Functions
 
 ```bash
-supabase functions deploy
-```
-
-Or deploy everything with:
-
-```bash
 dndev deploy
 ```
 
@@ -269,7 +259,7 @@ dndev deploy
 
 ### Chatbot (`@donotdev/ai`)
 
-The decision-tree bot stores its documents, releases and turns through the CRUD layer only: three framework entities (`@donotdev/ai/entities`) that `dn generate sql` / `dn setup supabase` include when the app config has `ai.chatbot` (row audience `{ role, tier }` on releases, guest creates with a create rate limit on turns, generated like any entity). This package ships nothing chatbot-specific; the bot's typed-text router is the `chatbot-route` Edge Function (`createChatRouteFunction`, `@donotdev/functions/supabase`), called through the callable provider. Setup: `packages/features/ai/guidelines/CHATBOT.md` §11.
+The decision-tree bot stores its documents, releases and turns through the CRUD layer only: three framework entities (`@donotdev/ai/entities`) that `dndev uat` / `dndev deploy` include when the app config has `ai.chatbot` (row access rule `access.rowAuth` on releases, guest creates with a create rate limit on turns, generated like any entity). This package ships nothing chatbot-specific; the bot's typed-text router is the `chatbot-route` Edge Function (`createChatRouteFunction`, `@donotdev/functions/supabase`), called through the callable provider. Setup: `packages/features/ai/guidelines/CHATBOT.md` §11.
 
 ## Adapter Behavior (DB-Managed Timestamps)
 
@@ -286,11 +276,43 @@ You never set timestamps in app code - the DB owns them.
 
 ## Guest Writes and the Create Rate Limit
 
-- **Guest creates.** An entity with `access.create: 'guest'` accepts rows from visitors without a session: `add()` and insert-only `bulk()` do not refuse them client-side, row-level security decides. The generated SQL (`dn generate sql`) revokes `INSERT` from `anon` on every table and grants it back on guest-create entities only, for `id` and the writable columns (never `created_*` / `updated_*`: the audit trigger stamps them, `created_by_id` stays NULL). The adapter mints the id and does not read the row back (a guest may not read what they create; RETURNING needs the select policy): `add()` returns the id and the written values. `set`, `update`, `delete` and bulk updates / deletes still need a session.
-- **No read-back of rows the caller may not read.** A signed-in create reads the row back only when the caller may read it (`access.read`, and below admin a visible status and no row audience); otherwise it inserts without read-back, like a guest (RETURNING a row the select policy hides fails the whole insert with `42501`). `add()` then returns the minted id and the written values.
+- **Guest creates.** An entity with `access.create: 'guest'` accepts rows from visitors without a session: `add()` and insert-only `bulk()` do not refuse them client-side, row-level security decides. The generated SQL revokes `INSERT` from `anon` on every table and grants it back on guest-create entities only, for `id` and the writable columns (never `created_*` / `updated_*`: the audit trigger stamps them, `created_by_id` stays NULL). The adapter mints the id and does not read the row back (a guest may not read what they create; RETURNING needs the select policy): `add()` returns the id and the written values. `set`, `update`, `delete` and bulk updates / deletes still need a session.
+- **No read-back of rows the caller may not read.** A signed-in create reads the row back only when the caller may read it (`access.read`, and below admin a visible status and no row access rule); otherwise it inserts without read-back, like a guest (RETURNING a row the select policy hides fails the whole insert with `42501`). `add()` then returns the minted id and the written values.
 - **Create rate limit.** `rateLimit: { create: { max, windowSeconds } }` on the entity: a generated `BEFORE INSERT` trigger (`public.dndev_create_rate_limit`) counts each created row in the framework's `public.rate_limit_check`, per login (`<table>:create:uid:<id>`), else per client IP (`<table>:create:ip:<ip>`: rightmost `x-forwarded-for`, then `cf-connecting-ip`, then `unknown`). `max` rows pass per window; the next insert fails with SQLSTATE `PT429` (HTTP 429). Only `anon` / `authenticated` requests count; server code (service key, migrations) is not limited. Needs migrations `20250101000001_rate_limits.sql` and `20250101000007_rate_limit_check.sql` (functions-supabase templates); without them inserts into the table fail.
 - **Errors, by code.** Postgres `42501` (row-level security or a privilege refused the write) → `DoNotDevError` `permission-denied`; `PT429` → `rate-limit-exceeded` (`ERROR_CODES.RATE_LIMIT_EXCEEDED`); `23505` (duplicate of a unique key: the generated `uniqueKeys` indexes, any unique constraint) → `already-exists` (`ERROR_CODES.ALREADY_EXISTS`); the database error stays in `details.originalError` / `originalMessage`. Bulk failures carry the same `code`.
-- **Rows per role and tier** (`access.rowAudience`) are generated into the select policy from the session claims (`app_metadata.role`, `app_metadata.subscription`): see the CRUD guide and `docs/architecture/CRUD_AND_ENTITIES.md` ("Row Audience").
+- **Owner read** (`ownership.ownerFields`) is generated into the select policy: a caller also reads the rows whose owner column holds their id (read only; see `docs/architecture/CRUD_AND_ENTITIES.md`, "Supabase: owner read in the select policy").
+- **Rows with their own access rule** (`access.rowAuth`) are generated into the select policy from the session claims (`app_metadata.role`, `app_metadata.subscription`): see the CRUD guide and `docs/architecture/CRUD_AND_ENTITIES.md` ("Row Access Rule").
+- **Read conditions and mirror fields** (`access.readWhen`, field `mirror`): see "Read conditions and mirror fields" below.
+
+## Read conditions and mirror fields
+
+- **Policy.** `access.readWhen` conditions are AND-ed into the one generated `<table>_select` (no restrictive policy): `USING ((status NOT IN ('draft', 'deleted') [AND rowAuth] AND brand_status = 'available' AND ends_on >= (now() AT TIME ZONE 'Europe/Paris')::date) OR <admin>) [OR <owner>]`. The database clock decides; the client adapter adds no filter. The policy without the conditions is adopted as an earlier generated shape. One index per condition column and per mirror reference column (`<table>_<column>_rule_idx`, comment `dndev:index:(<column>)`; a same-name index you wrote is left with a warning).
+- **Mirrors.** Per mirror field: `<child>_mirror_<column>` (`BEFORE INSERT OR UPDATE` on the child, `public.dndev_mirror_pull`: sets the column from the referenced row) and `<parent>_mirror_<child>_<column>` (`AFTER UPDATE OF <field> OR DELETE` on the parent, `public.dndev_mirror_push`: updates the children whose value differs, empties them when the parent is deleted). Both functions are `SECURITY DEFINER` with `search_path = ''`: a brand owner hiding their brand updates its products even without any right on products. A client sending a mirror value: `DN403` below admin (the editable guard fires first), overwritten for an admin. Every apply runs the reconcile (`UPDATE child c SET col = p.field FROM parent p WHERE p.id = c.via AND c.col IS DISTINCT FROM p.field`, then orphans set NULL): the first deploy fills the new column; later applies touch no row. Mirror triggers of the framework that no entity declares are dropped on a whole apply. Reconcile and push updates are writes (the audit trigger moves `updated_at`).
+- **Checks when the SQL is built.** The referenced entity and field exist, same value kind, the source is not a mirror, the mirror is not readable by more callers than its source (exempt: pinned by a `readWhen` `==` literal on an entity without owners).
+- **Edge functions** (service role, no policy): `list` / `listCard` / `aggregate` add `readFilterOf` clauses, `get` runs `assertCanRead`, `createEntityStore` reads filter by default (`includeHidden: true` bypasses).
+- **Migrating a hand-written policy** (e.g. `products_select` joining `brands`): declare the mirror and `readWhen` on the entity; one migration `DROP POLICY "products_select" ON "products";`; deploy (migration first, then the entity SQL: between the two nobody below the table owner reads the table, seconds, fail closed). A view that joined the parent can read the mirror column instead.
+
+## Write Access in the Database (0.3.16)
+
+- **Applied on every backend deploy.** `dndev deploy` with a backend scope (`functions`, `both`, `all`; menu "Backend only (Supabase)"), on the app that holds `supabase/migrations`, pushes the pending migrations, then applies the entity SQL in one transaction through the Management API: re-runnable, never drops a table, a column or a row; a refusal rolls it back and stops the deploy. It holds `ACCESS EXCLUSIVE` on every entity table (and `storage.objects` with storage rules) until it commits, under `SET LOCAL lock_timeout = '5s'` (`ENTITY_SQL_LOCK_TIMEOUT`): a table busy with a long query or transaction fails the deploy within 5 s (nothing applied; deploy again) instead of queueing every query on it behind the deploy. Needs only `SUPABASE_ACCESS_TOKEN`: the pending migrations go through the Management API too, each file in its own transaction with its history row (no Supabase CLI, no database password). A frontend deploy never touches the database.
+- **Policy marker.** Generated policies carry `COMMENT ON POLICY … IS 'dndev:policy'`. Before replacing `<table>_select|insert|update|delete`, `public.dndev_claim_policy` checks the existing one: marked or equal to a policy the framework generated (the current one, one written before the marker, or one generated while the operation had another role) → replaced; anything else → the apply fails naming the table, the policy and the fix written from the live policy: `DROP POLICY <name> …; CREATE POLICY <name>_custom … AS RESTRICTIVE FOR <command> TO <roles> USING (…) WITH CHECK (…);` (a permissive policy beside the generated one would widen it; `ALTER POLICY` cannot make it restrictive).
+- **Owners.** `access.update` / `access.delete` below admin: `USING` and `WITH CHECK` are `((role) AND owner) OR admin` (`ownership.ownerFields`, the owner condition of the select policy). `access.create` below admin with owner fields: the insert `WITH CHECK` is `((role) AND every owner column IS NULL OR = auth.uid()) OR admin`: no row is created for another owner (`created_by_id` is stamped with the caller by the audit trigger before the check).
+- **`editable` guard.** One `BEFORE INSERT OR UPDATE` trigger per table (`<table>_editable_guard`, `public.dndev_editable_guard`), active for `anon` / `authenticated` only: a column the caller's role may not write (`editable` above their role, `create-only` on update, `false` / `generated` / technical / hidden below admin; a `computed` field follows the entity's create / update role) set on insert or changed on update raises SQLSTATE `DN403`, message `<table>_<column>_not_editable: role <role> may not write <column> on <insert|update> (rule: <rule>)`, `DETAIL` `{"column", "rule"}`. Status: an entity that declares `fields.status.editable` has `status` guarded too (a removal excepted) and a CHECK of its allowed statuses; with `access.delete` above `access.update`, setting `status` to `deleted` by update needs the delete role (`<table>_status_not_editable: … it deletes the row`). Not the caller's write, so not refused: on insert the column's own default (a `DEFAULT` set by a migration, a sequence or identity value this insert drew), on update a generated column (`GENERATED ALWAYS … STORED`); a default that changes at each evaluation (`random()`, `gen_random_uuid()`, `clock_timestamp()`) on a restricted column is refused below its role. The adapter maps it to `permission-denied` with `details.field` / `details.rule`, and runs the same check before sending (`assertCanWrite`). Service role, `SECURITY DEFINER` functions and migrations are not checked: server code writes locked columns.
+- Migration steps (messages and fixes): CRUD guide, "Migrating to enforced write access (@donotdev/core 0.3.16)".
+
+## Storage Rules (generated)
+
+The entity SQL (applied by `dndev deploy`) writes the storage side of every upload field (`image`, `images`, `file`, `files`, `document`, `documents`; public and private). Uploads go straight from the browser to Storage; the bucket and its policies are the guard.
+
+- **Bucket name: the field.** `options.fieldSpecific.bucket`, default `'uploads'` (`DEFAULT_UPLOAD_BUCKET`, `@donotdev/core`), `'private'` for private files (`DEFAULT_PRIVATE_UPLOAD_BUCKET`). The entity is the one place that names it: crud passes it with each upload and `SupabaseStorageAdapter` uploads there (the adapter takes no bucket), and the generator writes that bucket's rules. Entities are shared by every app of a project and by the generator, so they cannot disagree.
+- **Bucket row** (upserted by id): `public = true` (public files, served by permanent URL) or `false` (`fieldSpecific.private: true`: signed URLs only), `file_size_limit`, `allowed_mime_types`.
+  - Images: `image/webp` only (crud stores WebP); largest file `fieldSpecific.storedMaxSize`, else 1.2 bytes per pixel of the field's box (`fieldSpecific.image.maxWidth` x `maxHeight`, default 1920 x 1440: 3,317,760 bytes). 1.2 is above the worst case measured with the framework encoder at any quality (random noise, 1920 x 1440: 0.75-0.77 B/px at quality 0.85, 1.13 at quality 1.0); photos weigh 0.1-0.3 B/px.
+  - Files and documents: largest file `fieldSpecific.maxSize`, else 50 MiB (files) / 25 MiB (documents), the picker's limit. Types: the MIME tokens of `fieldSpecific.accept`; any type when `accept` names an extension (`.csv`: the browser sends whatever type the OS reports) and for document fields without `accept`.
+- **Policies on `storage.objects`**: `<bucket>_upload_select|insert|update|delete`, `bucket_id = '<bucket>' AND <role check>`, the role check of the table policies, for the lowest role that may write one of the bucket's fields (per field: the stricter of its `editable` rule and the entity's `access.create` / `access.update`; a locked field: admin). Uploads upsert (SELECT + INSERT + UPDATE), deletes need SELECT + DELETE. Public bucket: reads go through the public URL, no other role gets SELECT, so nobody else lists the bucket. Private bucket: SELECT also for the lowest role that sees one of its fields (the stricter of the field's `visibility` and the entity's `access.read`), as the reader signs the URL.
+- **Visibility decides public or private.** An upload field not visible to guests must be `private: true` (a public bucket serves its files to anyone with the URL): generation fails otherwise, naming the field. A private field visible to guests, or with a visibility no storage policy can check (`owner`, `technical`, `hidden`), fails too. A bucket is public or private: fields sharing it must agree.
+- **Several fields in one bucket** (fields of one entity or of several): one rule, the union of their types (any type if one field takes any), the largest of their sizes, the lowest of their writer roles. A bucket shared by images and documents therefore takes the documents' size and types: give the documents their own bucket to keep the image rule tight.
+- **Guests never write.** An upload field guests may write fails the generation (the policies would let anyone write and delete every file of the bucket): give the field or the entity a signed-in role.
+- **Existing projects.** Same marker and claim as the table policies: a hand-written policy with a generated name stops the apply (rename it). Hand-written policies with other names stay and still grant what they grant (policies add up); each hand-written storage.objects policy that names a generated bucket is reported with the `DROP POLICY` to run once the generated rule replaces it (`dndev deploy`: a warning line after the apply; a migration run by `psql`: a `WARNING`). Generated storage policies of a bucket no field names any more are dropped; buckets and files are never dropped.
 
 ---
 
@@ -307,6 +329,8 @@ You never set timestamps in app code - the DB owns them.
 **Client (Next.js):** `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIC_KEY` (and the optional `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, as above). With `createBrowserClient` the generated `src/proxy.next.ts` reads them too: it verifies authenticated page requests (`getUser()` for documents, local `getClaims()` for RSC soft navigations and prefetches) and refreshes expired sessions as needed (`refreshSupabaseSession` from `@donotdev/supabase/server`). It throws without these env vars.
 
 **On-demand revalidation (Next.js):** the build generates `src/app/api/dndev/revalidate/route.next.ts` (POST). A Supabase database webhook on each watched table (insert, update, delete) calls it with the header `Authorization: Bearer <DNDEV_REVALIDATE_SECRET>`; `readDatabaseWebhook` reads the body (`{ type, table, schema, record, old_record }`) and the cached pages showing the row are invalidated in every language: its entity pages (route `meta.entity` = table: the collection of the entity the page declares in PageMeta, new and old param value), every static page, `/sitemap.xml`, `/llms.txt`. Not covered: entity pages listing another table's rows (a brand page's products) and dynamic routes without an entity; they refresh on `appConfig.revalidate`. Put the webhook on public content tables only (tables of the `public` schema whose rows public pages show): every call invalidates all static pages, so a webhook on orders, carts or other high-write tables re-renders the whole site needlessly; a table outside `public` is refused (400). `DNDEV_REVALIDATE_SECRET` unset or shorter than 32 characters: every call fails (500). Server env only, never `NEXT_PUBLIC_`.
+
+**IndexNow (Next.js, opt-in):** set `DNDEV_INDEXNOW_KEY` (8 to 128 characters, only `a-z A-Z 0-9 -`; server env, never `NEXT_PUBLIC_`) in the build and the runtime env (Vercel: both; a build run by Turbo, Vercel's default for a monorepo, sees it only when `turbo.json` lists it in the `build` task's `env`, as the app template does: otherwise `/<key>.txt` answers 404) to tell search engines at once when a row changes (Naver, Bing, Yandex, Seznam, Yep… share IndexNow submissions). The build writes the key file `public/<key>.txt` (content = the key, served at `/<key>.txt`; git-ignored by the consumer `.gitignore` `*.txt`; a previous key's file is removed). After the invalidation, the revalidation route submits the public URLs of the row's entity pages (new and old row, every language, `NEXT_PUBLIC_APP_URL` + the app's `trailingSlash`, the sitemap's form; a deleted or hidden row's URL too) to `https://api.indexnow.org/indexnow`, awaits the answer and adds it to the JSON (`indexNow: { status, urls }`). Static pages and feeds are not submitted; a table no entity route uses submits nothing. An IndexNow refusal (403 key, 422 host, 429 rate) or network error is logged and reported as `indexNow.error`; the call still answers 200 (the revalidation succeeded). Unset or empty: off. Malformed: the build fails and every call fails (500), naming the variable; set without `NEXT_PUBLIC_APP_URL`: every call fails (500).
 
 **Server (Edge Functions, API routes):** use the same URL and `SUPABASE_SECRET_KEY` for admin operations. Never expose the service_role key to the client. Put it in `.dndev.secrets` at project root (or your host's env for production).
 
@@ -349,14 +373,12 @@ The app talks to your Supabase project directly.
 dndev emu start
 ```
 
-Or install the [Supabase CLI](https://supabase.com/docs/guides/cli) and run `supabase start` for a local Postgres + Auth + Storage stack. Point `VITE_SUPABASE_URL` and keys to the local instance.
-
 ---
 
 ## Troubleshooting
 
 **"Table not found" / "relation does not exist"**
-- Run `dndev setup` - it generates SQL and pushes via Management API. Or copy the SQL from `supabase/migrations/` into the Dashboard SQL Editor.
+- Run `dndev deploy`.
 
 **"Permission denied" / RLS errors**
 - Check RLS policies in Supabase Dashboard > Database > Policies
@@ -368,4 +390,4 @@ Or install the [Supabase CLI](https://supabase.com/docs/guides/cli) and run `sup
 
 ---
 
-**`dndev coach` > fill `.env` + `.dndev.secrets` > `dndev setup` > `dndev dev`. The adapter normalizes everything automatically.**
+**`dndev coach` > fill `.env` + `.dndev.secrets` > `dndev deploy` > `dndev dev`. The adapter normalizes everything automatically.**

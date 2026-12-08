@@ -8,6 +8,7 @@
  */
 
 export * from './client';
+export { applyWhereClause, type WhereClauseBuilder } from './common/whereClause';
 export {
   createEntityAwareMapper,
   defaultFieldMapper,

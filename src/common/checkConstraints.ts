@@ -3,7 +3,7 @@
 /**
  * @fileoverview Generated CHECK constraints: names, rules, messages
  * @description One place for the contract between the SQL generator
- * (`@donotdev/tooling` sqlChecks + `db-check`, which import it as
+ * (`../enforcement/sqlChecks.ts`, and tooling's `db-check`, which imports it as
  * `@donotdev/supabase/checks`) and the Supabase CRUD adapter: generated CHECK constraints are named
  * `<table>_<column>_<rule>`, and a Postgres `23514` violation of one maps back to
  * the entity field and the i18n key the client shows for the same rule.

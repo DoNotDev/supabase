@@ -179,7 +179,8 @@ describe('SupabaseCrudAdapter.add without a session (guest create)', () => {
       code: '23505',
       message: 'duplicate key value violates unique constraint "guest_submissions_email_unique"',
     };
-    const fake = fakeClient({ session: true, error: dbError });
+    // An admin: the update below passes the client write check (access.update is admin)
+    const fake = fakeClient({ session: true, error: dbError, role: 'admin' });
     const adapter = new SupabaseCrudAdapter(fake.client);
 
     await expect(adapter.add('guest_submissions', submission, schemas.create)).rejects.toMatchObject({
