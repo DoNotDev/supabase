@@ -30,6 +30,7 @@ import type {
   AuthHardeningContext,
   AuthSessionSnapshot,
   ListAuthUsersResponse,
+  OAuthConsentRequest,
 } from '@donotdev/core';
 import {
   isClient,
@@ -960,6 +961,70 @@ export class SupabaseAuth implements AuthProvider {
     } catch (error) {
       if (error instanceof DoNotDevError) throw error;
       throw wrapAuthError(error, 'SupabaseAuth', 'verifyEmailCode');
+    }
+  }
+
+  /**
+   * The consent page's OAuth request (Supabase Auth's OAuth 2.1 server:
+   * `auth.oauth.getAuthorizationDetails`). Already allowed: Auth answers with the client's
+   * redirect URL, the browser goes there and the result is null. Needs a signed-in user.
+   *
+   * @param authorizationId - The `authorization_id` of the consent page's URL
+   * @returns The client's name and redirect URI, or null (already allowed, redirecting)
+   * @throws DoNotDevError via `wrapAuthError` (unknown or expired request, no session)
+   */
+  async getOAuthConsent(
+    authorizationId: string
+  ): Promise<OAuthConsentRequest | null> {
+    try {
+      const { data, error } =
+        await this.client.auth.oauth.getAuthorizationDetails(authorizationId);
+      if (error) throw wrapAuthError(error, 'SupabaseAuth', 'getOAuthConsent');
+      if (!('authorization_id' in data)) {
+        // the redirect URI the client registered with Auth: any scheme (native clients)
+        await redirectToExternalUrl(data.redirect_url, { validateUrl: false });
+        return null;
+      }
+      return { clientName: data.client.name, redirectUri: data.redirect_uri };
+    } catch (error) {
+      if (error instanceof DoNotDevError) throw error;
+      throw wrapAuthError(error, 'SupabaseAuth', 'getOAuthConsent');
+    }
+  }
+
+  /**
+   * Allow the consent page's OAuth request (`auth.oauth.approveAuthorization`): supabase-js
+   * sends the browser back to the client with the authorization code.
+   *
+   * @param authorizationId - The `authorization_id` of the consent page's URL
+   * @throws DoNotDevError via `wrapAuthError`
+   */
+  async approveOAuthConsent(authorizationId: string): Promise<void> {
+    try {
+      const { error } =
+        await this.client.auth.oauth.approveAuthorization(authorizationId);
+      if (error) throw wrapAuthError(error, 'SupabaseAuth', 'approveOAuthConsent');
+    } catch (error) {
+      if (error instanceof DoNotDevError) throw error;
+      throw wrapAuthError(error, 'SupabaseAuth', 'approveOAuthConsent');
+    }
+  }
+
+  /**
+   * Refuse the consent page's OAuth request (`auth.oauth.denyAuthorization`): supabase-js
+   * sends the browser back to the client with `access_denied`.
+   *
+   * @param authorizationId - The `authorization_id` of the consent page's URL
+   * @throws DoNotDevError via `wrapAuthError`
+   */
+  async denyOAuthConsent(authorizationId: string): Promise<void> {
+    try {
+      const { error } =
+        await this.client.auth.oauth.denyAuthorization(authorizationId);
+      if (error) throw wrapAuthError(error, 'SupabaseAuth', 'denyOAuthConsent');
+    } catch (error) {
+      if (error instanceof DoNotDevError) throw error;
+      throw wrapAuthError(error, 'SupabaseAuth', 'denyOAuthConsent');
     }
   }
 

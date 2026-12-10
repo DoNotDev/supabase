@@ -64,6 +64,13 @@ const ROLE_LEVEL: Record<string, number> = {
 };
 
 /**
+ * Access level of an operation only the server performs (service role): no policy is written
+ * for it, so `anon` and `authenticated` (whatever their `app_metadata.role`, `super` included)
+ * get nothing through PostgREST. Mirrors `SERVER_ONLY` of @donotdev/core.
+ */
+const SERVER_ONLY = 'server';
+
+/**
  * Column type of a new column, from the descriptor value kind. Existing columns are
  * never altered (`ADD COLUMN IF NOT EXISTS`).
  */
@@ -609,6 +616,9 @@ function roleToSqlCondition(role: AccessRole, warn: (message: string) => void): 
     case 'super':
       // Super only
       return "(auth.jwt()->'app_metadata'->>'role') = 'super'";
+    case SERVER_ONLY:
+      // No API role (no policy is created for it: buildRlsSql)
+      return 'false';
     default:
       // Unknown role → deny by default (safe). Log warning so developer is aware.
       warn(`Unknown access role "${role}" — defaulting to deny (false). Use guest|user|admin|super.`);
@@ -704,6 +714,8 @@ function rowWriteCondition(role: string, owner: string | null, warn: (message: s
  * @throws EnforcementError for a role outside the hierarchy (it would admit nobody)
  */
 function editRoleLevel(role: string, names: AccessNames, where: string): number {
+  // server-only: above every role a session carries
+  if (role === SERVER_ONLY) return Math.max(...Object.values(ROLE_LEVEL), names.roles.length) + 1;
   const level = ROLE_LEVEL[role] ?? names.roles.indexOf(role);
   if (level < 0) {
     throw new EnforcementError(
@@ -1255,7 +1267,8 @@ CREATE TRIGGER ${trigger}
    */
   private warnRestrictedFields(entity: SqlEntity, core: EnforcementRules): string | null {
     const descriptor = core.describeEntity(entity);
-    if (isAdminLevel(descriptor.access.roles.read)) return null;
+    const { read } = descriptor.access.roles;
+    if (isAdminLevel(read) || read === SERVER_ONLY) return null;
     const restricted = Object.entries(descriptor.fields)
       .filter(([key, field]) => !TECHNICAL_KEYS.has(key) && field.visibleAt !== 'guest' && field.visibleAt !== 'user')
       .map(([key, field]) => `${key} (${field.visibleAt})`);
@@ -1275,6 +1288,8 @@ CREATE TRIGGER ${trigger}
    * - update / delete: the role; below admin, only rows the caller owns (owner condition,
    *   the select policy's expression), or admin; update checks it on the old row (USING)
    *   and on the new one (WITH CHECK), so a row cannot be handed to another owner.
+   * An operation whose role is server-only (`'server'`) gets no policy: only the service role
+   * (which bypasses row-level security) reaches it.
    * Each policy is claimed first (`public.dndev_claim_policy`: a same-name policy the
    * framework did not write stops the migration; the shapes it adopts are the current
    * policy, the forms written before the marker, the policy generated while the operation
@@ -1348,7 +1363,8 @@ CREATE TRIGGER ${trigger}
       );
       return `SELECT public.dndev_claim_policy(${sqlText(quoted)}::regclass, ${sqlText(policy.name)}, '${policy.command}', ${sqlText(JSON.stringify(shapes))}::jsonb);`;
     });
-    const creates = policies.map(
+    // a server-only operation keeps no policy: claimed and dropped, never created
+    const creates = policies.filter((policy) => roles[POLICY_OPERATION[policy.command]] !== SERVER_ONLY).map(
       (policy) =>
         `CREATE POLICY "${policy.name}" ON ${quoted}\n  FOR ${policy.command}` +
         (policy.using !== undefined ? ` USING (${policy.using})` : '') +

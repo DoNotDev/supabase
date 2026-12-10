@@ -3,7 +3,7 @@
 /**
  * @fileoverview Supabase Callable Provider
  * @description ICallableProvider implementation using Supabase Edge Functions.
- * Auth token is automatically passed by the Supabase client SDK.
+ * Auth token is automatically passed by the Supabase client SDK; `options.idempotencyKey` is sent as the `Idempotency-Key` header.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -12,8 +12,12 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import type { ICallableProvider } from '@donotdev/core';
-import { wrapCrudError, DoNotDevError } from '@donotdev/core';
+import type { CallableOptions, ICallableProvider } from '@donotdev/core';
+import {
+  wrapCrudError,
+  DoNotDevError,
+  IDEMPOTENCY_KEY_HEADER,
+} from '@donotdev/core';
 
 // =============================================================================
 // Helpers
@@ -108,7 +112,11 @@ export class SupabaseCallableProvider implements ICallableProvider {
       : null;
   }
 
-  async call<TReq, TRes>(functionName: string, data: TReq): Promise<TRes> {
+  async call<TReq, TRes>(
+    functionName: string,
+    data: TReq,
+    options?: CallableOptions
+  ): Promise<TRes> {
     try {
       // Detect CRUD operations by naming convention.
       // If crudCollections is set, only route those explicit collections — prevents
@@ -128,14 +136,28 @@ export class SupabaseCallableProvider implements ICallableProvider {
 
       const { data: result, error } = await this.client.functions.invoke(
         targetFunction,
+        // supabase-js merges these headers over its own (auth, apikey)
         {
           body,
+          ...(options?.idempotencyKey
+            ? { headers: { [IDEMPOTENCY_KEY_HEADER]: options.idempotencyKey } }
+            : {}),
         }
       );
 
       if (error) {
+        // why: FunctionsHttpError keeps the HTTP status on `context` (the raw Response); the
+        // error mapper reads `response.status`, so a 404 (function not deployed), 403 or 429
+        // would otherwise all map to `unknown`
+        const cause = error instanceof Error ? error : new Error(String(error));
+        const status =
+          'context' in cause && cause.context instanceof Response
+            ? cause.context.status
+            : undefined;
         const wrapped = wrapCrudError(
-          error instanceof Error ? error : new Error(String(error)),
+          status === undefined
+            ? cause
+            : Object.assign(new Error(cause.message), { response: { status } }),
           'SupabaseCallableProvider',
           'call',
           functionName

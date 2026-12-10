@@ -55,6 +55,15 @@ function createMockSupabaseClient(overrides?: {
     resend: vi.fn().mockResolvedValue(undefined),
     signInWithOtp: vi.fn().mockResolvedValue({ error: null }),
     verifyOtp: vi.fn().mockResolvedValue({ data: { user: null }, error: null }),
+    oauth: {
+      getAuthorizationDetails: vi.fn(),
+      approveAuthorization: vi
+        .fn()
+        .mockResolvedValue({ data: { redirect_url: 'http://localhost:1/cb?code=c' }, error: null }),
+      denyAuthorization: vi
+        .fn()
+        .mockResolvedValue({ data: { redirect_url: 'http://localhost:1/cb?error=access_denied' }, error: null }),
+    },
   };
 
   return {
@@ -260,6 +269,51 @@ describe('SupabaseAuth — AuthProvider contract', () => {
     await expect(
       provider.verifyEmailCode('new@example.com', '00000000')
     ).rejects.toMatchObject({ details: { originalCode: 'otp_expired' } });
+  });
+});
+
+describe('SupabaseAuth — OAuth consent (Supabase Auth OAuth 2.1 server)', () => {
+  let client: ReturnType<typeof createMockSupabaseClient>;
+  let provider: SupabaseAuth;
+  let oauth: Record<string, ReturnType<typeof vi.fn>>;
+
+  beforeEach(() => {
+    client = createMockSupabaseClient();
+    provider = new SupabaseAuth(client);
+    oauth = (client as unknown as { auth: { oauth: Record<string, ReturnType<typeof vi.fn>> } }).auth.oauth;
+  });
+
+  it('getOAuthConsent() returns the client name and its redirect URI', async () => {
+    oauth.getAuthorizationDetails!.mockResolvedValue({
+      data: {
+        authorization_id: 'a1',
+        redirect_uri: 'http://localhost:33418/callback',
+        client: { id: 'c1', name: 'Claude Code', uri: '', logo_uri: '' },
+        user: { id: 'u1', email: 'pro@example.com' },
+        scope: 'openid email',
+      },
+      error: null,
+    });
+    await expect(provider.getOAuthConsent('a1')).resolves.toEqual({
+      clientName: 'Claude Code',
+      redirectUri: 'http://localhost:33418/callback',
+    });
+    expect(oauth.getAuthorizationDetails).toHaveBeenCalledWith('a1');
+  });
+
+  it('getOAuthConsent() rejects on an unknown or expired request', async () => {
+    oauth.getAuthorizationDetails!.mockResolvedValue({
+      data: null,
+      error: Object.assign(new Error('authorization not found'), { status: 404 }),
+    });
+    await expect(provider.getOAuthConsent('gone')).rejects.toThrow('authorization not found');
+  });
+
+  it('approveOAuthConsent() / denyOAuthConsent() answer through supabase-js (it redirects)', async () => {
+    await expect(provider.approveOAuthConsent('a1')).resolves.toBeUndefined();
+    await expect(provider.denyOAuthConsent('a2')).resolves.toBeUndefined();
+    expect(oauth.approveAuthorization).toHaveBeenCalledWith('a1');
+    expect(oauth.denyAuthorization).toHaveBeenCalledWith('a2');
   });
 });
 

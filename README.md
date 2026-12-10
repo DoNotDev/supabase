@@ -228,6 +228,7 @@ configureProviders({
 |--------|----------|------------|
 | `deleteAccount()` | Requires `callable` provider + `delete-account` edge function (both auto-configured by `dndev setup supabase`) | N/A — works out of the box |
 | `listUsers()` | Admin only. Requires `callable` provider + `list-auth-users` edge function (`createListAuthUsers` from `@donotdev/functions/supabase`) | Deploy the edge function (3-line `index.ts`) |
+| `getOAuthConsent()` / `approveOAuthConsent()` / `denyOAuthConsent()` | `auth.oauth.*` of Supabase Auth's OAuth 2.1 server (consent page). Needs `[auth.oauth_server] enabled` and `authorization_url_path` = the consent page | N/A |
 | `signInWithGoogleCredential()` | Returns `null` | Use `signInWithPartner('google')` for standard OAuth flow |
 | `reauthenticateWithProvider()` | Triggers full OAuth redirect | Works but navigates away from page (no popup) |
 

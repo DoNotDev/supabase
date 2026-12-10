@@ -103,6 +103,31 @@ describe('SupabaseCallableProvider — ICallableProvider contract', () => {
     expect(result.roundsRemaining).toBe(2);
   });
 
+  // ---- Idempotency key (CallableOptions) ----
+
+  it('call() sends options.idempotencyKey as the Idempotency-Key header', async () => {
+    const invoke = vi.mocked(client.functions.invoke);
+    invoke.mockResolvedValue({ data: { ok: true }, error: null });
+
+    await provider.call('ai/problem', { contextId: 'c1' }, {
+      idempotencyKey: 'k-1',
+    });
+
+    expect(invoke).toHaveBeenCalledWith('ai/problem', {
+      body: { contextId: 'c1' },
+      headers: { 'Idempotency-Key': 'k-1' },
+    });
+  });
+
+  it('call() without options sends no headers key', async () => {
+    const invoke = vi.mocked(client.functions.invoke);
+    invoke.mockResolvedValue({ data: {}, error: null });
+
+    await provider.call('ai/list', { contextId: null });
+
+    expect(invoke.mock.calls[0]?.[1]).toEqual({ body: { contextId: null } });
+  });
+
   // ---- CRUD auto-routing ----
 
   it('routes CRUD operations to crud edge function (no crudCollections)', async () => {
@@ -246,6 +271,19 @@ describe('SupabaseCallableProvider — ICallableProvider contract', () => {
       .catch((e: unknown) => e)) as DoNotDevError;
     expect(err).toBeInstanceOf(DoNotDevError);
     expect(err.details?.serverMessage).toBeUndefined();
+  });
+
+  it('maps the HTTP status of a non-2xx response to the error code', async () => {
+    // a function that is not deployed answers 404 with no framework body
+    const httpError = Object.assign(new Error('non-2xx'), {
+      context: new Response('Not found', { status: 404 }),
+    });
+    const p = new SupabaseCallableProvider(
+      createMockSupabaseClient({ invokeResult: { data: null, error: httpError } })
+    );
+
+    const err = (await p.call('ai/list', {}).catch((e: unknown) => e)) as DoNotDevError;
+    expect(err.code).toBe('not-found');
   });
 
   it('preserves DoNotDevError when re-thrown', async () => {

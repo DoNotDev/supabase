@@ -410,3 +410,20 @@ describe('create rate limit', () => {
     expect(sql).toContain("'%_create_rate_limited: at most % creates per % seconds'");
   });
 });
+
+describe('server-only access level', () => {
+  it('every operation server-only: RLS on, the policies claimed and dropped, none created', () => {
+    const sql = g().buildRlsSql('t', acc({ create: 'server', read: 'server', update: 'server', delete: 'server' }));
+    expect(sql).toContain('ALTER TABLE "t" ENABLE ROW LEVEL SECURITY;');
+    expect(sql).toContain('DROP POLICY IF EXISTS "t_select" ON "t";');
+    expect(sql).toContain('DROP POLICY IF EXISTS "t_delete" ON "t";');
+    expect(sql).not.toContain('CREATE POLICY');
+  });
+
+  it('one operation server-only: only its policy is left out', () => {
+    const sql = g().buildRlsSql('t', acc({ read: 'admin', create: 'server' }));
+    expect(sql).toContain('CREATE POLICY "t_select"');
+    expect(sql).toContain('CREATE POLICY "t_update"');
+    expect(sql).not.toContain('CREATE POLICY "t_insert"');
+  });
+});
